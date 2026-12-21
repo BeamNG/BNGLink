@@ -1,6 +1,6 @@
 import os
-import re
 import sys
+import time
 from fractions import Fraction
 
 import numpy as np
@@ -12,11 +12,11 @@ for p in (root_dir, pkg_dir):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import bnglink
 from bnglink import settings
 import bngusd.reader as usd_reader
 import materials
 import textures
+import transforms
 import vehicle
 
 TEX_DIR = os.path.join(pkg_dir, 'bng_textures')
@@ -30,7 +30,7 @@ def _frame_rate(value):
 
 
 def _create_sequence(path, take):
-    name = re.sub(r'[^A-Za-z0-9_]+', '_', os.path.splitext(os.path.basename(path))[0]).strip('_') or 'Take'
+    name = textures.asset_name(path, 'Take')
     unreal.EditorAssetLibrary.make_directory(TAKE_ASSET_DIR)
     asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
     package_name, asset_name = asset_tools.create_unique_asset_name(
@@ -202,12 +202,18 @@ def _add_transform_track(binding, frames, transforms):
     section = _add_unbounded_section(track)
     section.set_editor_property('use_quaternion_interpolation', True)
     channels = section.get_all_channels()
-    for frame, transform in zip(frames, transforms):
-        for channel, value in zip(channels, transform):
-            _add_key(channel, frame, value)
+    if not frames:
+        return
+    for channel_index, channel in enumerate(channels):
+        first = transforms[0][channel_index]
+        if all(transform[channel_index] == first for transform in transforms[1:]):
+            _add_key(channel, frames[0], first)
+            continue
+        for frame, transform in zip(frames, transforms):
+            _add_key(channel, frame, transform[channel_index])
 
 
-def _prepare_segment(segment, state, take, decoder, reference_origin):
+def _prepare_segment(segment, state, take, reference_origin):
     if not segment.sample_times:
         raise RuntimeError(f'Vehicle {segment.vehicle_id} has no deformation samples')
 
@@ -218,8 +224,6 @@ def _prepare_segment(segment, state, take, decoder, reference_origin):
     ) / take.capture_fps
     sample_count = len(segment.sample_times)
     node_samples = np.empty((sample_count, len(segment.init['node_ids']), 3), dtype=np.float32)
-    rotation_samples = np.empty((sample_count, 4), dtype=np.float32)
-    translation_samples = np.empty((sample_count, 3), dtype=np.float32)
     transform_components = [state['root'].root_component]
     transform_components.extend(prop['actor'].root_component for prop in state['props'])
     transforms_by_component = [[] for _ in transform_components]
@@ -233,15 +237,11 @@ def _prepare_segment(segment, state, take, decoder, reference_origin):
         if damage_changed or not damage_times:
             damage_times.append(seconds)
             damage_indices.append(body['indices'].copy())
-        vehicle.apply_body(state, sync, decoder, update_component=False)
+        transforms.nodes_to_unreal(sync['node_raw'], node_samples[sample_index])
         vehicle.apply_transforms(state, sync, reference_origin)
-        node_samples[sample_index] = body['vehicle_nodes']
-        q = body['vehicle_q']
-        rotation_samples[sample_index] = (q[1], q[2], q[3], q[0])
-        translation_samples[sample_index] = body['vehicle_t']
-        for component, transforms in zip(transform_components, transforms_by_component):
-            transforms.append(_relative_transform(component))
-        hidden_props = {int(pid) for pid in sync['hidden_props']}
+        for component, xforms in zip(transform_components, transforms_by_component):
+            xforms.append(_relative_transform(component))
+        hidden_props = state['hidden_props']
         for prop, visibility in zip(state['props'], prop_visibility):
             visibility.append(prop['pid'] not in hidden_props)
 
@@ -251,8 +251,6 @@ def _prepare_segment(segment, state, take, decoder, reference_origin):
         node_samples.shape[1],
         sample_seconds.ctypes.data,
         node_samples.ctypes.data,
-        rotation_samples.ctypes.data,
-        translation_samples.ctypes.data,
     )
     if not initialized:
         raise RuntimeError('BngVehicleMeshComponent.set_take failed')
@@ -282,25 +280,32 @@ def _material_sample_times(segment):
 
 
 def _prepare_materials(segment, state, take):
+    stats = dict.fromkeys(vehicle.BUILD_STATS_KEYS, 0)
     material_keys = {
         component: [[] for _ in sections]
         for component, sections in state['material_sections'].items()
     }
     current_versions = (0,) * len(segment.texture_versions)
     texture_assets = state['texture_assets']
-    for sample in _material_sample_times(segment):
+    roles = textures.texture_roles(segment.init['materials'])
+    # A variant only depends on the versions of the textures its own material samples
+    material_textures = [sorted(set(materials.texture_uses(m).values())) for m in segment.init['materials']]
+    materials_by_variant = {}
+    sample_times = _material_sample_times(segment)
+    version_changes = 0
+    for sample in sample_times:
         versions = tuple(
-            usd_reader.version_at(texture_versions, sample)
-            for texture_versions in segment.texture_versions
+            usd_reader.version_at(texture_versions, sample, starts)
+            for texture_versions, starts in zip(segment.texture_versions, segment.texture_starts)
         )
         if versions != current_versions:
             current_versions = versions
+            version_changes += 1
             texture_defs = [
                 texture_versions[version][1]
                 for texture_versions, version in zip(segment.texture_versions, versions)
             ]
-            texture_assets = textures.import_textures(
-                segment.vehicle_id, texture_defs, segment.init['materials'], TEX_DIR, save=True)
+            texture_assets = textures.import_textures(segment.vehicle_id, texture_defs, roles, TEX_DIR, stats=stats)
         switches = {
             switch_id: int(material_track(sample))
             for switch_id, material_track, _ in segment.switch_tracks
@@ -312,38 +317,52 @@ def _prepare_materials(segment, state, take):
                 material_id = switches.get(switch_id, base_material_id)
                 if material_id < 0:
                     material_id = base_material_id
-                material = materials.create_material(
-                    segment.init['materials'][material_id],
-                    segment.init['paints'],
-                    texture_assets,
-                    persistent=True,
-                )[0]
+                variant = (material_id, tuple(versions[index] for index in material_textures[material_id]))
+                material = materials_by_variant.get(variant)
+                if material is None:
+                    material = materials_by_variant[variant] = materials.create_material(
+                        segment.init['materials'][material_id], segment.init['paints'], texture_assets,
+                        stats, persistent=True)[0]
                 keys = material_keys[component][material_index]
                 if not keys or keys[-1][1] != material:
                     keys.append((frame, material))
+    print(
+        f'BNGLink Unreal USD import: material variants vehicle {segment.vehicle_id}: '
+        f'{len(sample_times)} samples, {version_changes} texture changes, '
+        f'{stats["tex_new"]}/{stats["tex_total"]} texture imports, '
+        f'{stats["mat_cached"]} cached, {stats["mat_on_disk"]} from disk, {stats["mat_new"]} new'
+    )
     return material_keys
 
 
 def import_take(path, fps=None):
+    import_start = time.perf_counter()
     path = str(path)
     take = usd_reader.Take(path, fps)
     if not take.segments:
         raise RuntimeError('Take has no vehicle segments')
+    print(
+        f'BNGLink Unreal USD import: opened {os.path.basename(path)} in '
+        f'{time.perf_counter() - import_start:.2f}s, {len(take.segments)} segments'
+    )
     sequence, duration = _create_sequence(path, take)
-    decoder = bnglink.BngDecoder()
     states = []
     take_end_frame = take.capture_end - take.capture_start
     first_segment = min(take.segments, key=lambda segment: segment.sample_times[0])
     reference_origin = first_segment.sync(first_segment.sample_times[0])['origin']
 
     for segment_index, segment in enumerate(take.segments):
+        segment_start = time.perf_counter()
         vehicle_states = {}
         vehicle.build_meshes(segment.init, vehicle_states, TEX_DIR, persistent=True)
+        build_end = time.perf_counter()
         state = vehicle_states[segment.vehicle_id]
         states.append(state)
         frames, transforms, prop_visibility = _prepare_segment(
-            segment, state, take, decoder, reference_origin)
+            segment, state, take, reference_origin)
+        samples_end = time.perf_counter()
         material_keys = _prepare_materials(segment, state, take)
+        materials_end = time.perf_counter()
         paint_tracks = [
             (paint_index, field, track)
             for paint_index, fields in enumerate(segment.paint_tracks)
@@ -397,12 +416,22 @@ def import_take(path, fps=None):
                 _add_material_parameter_track(
                     component_binding, material_index, segment, section_key,
                     paint_tracks, switch_tracks, take.capture_start)
+        segment_end = time.perf_counter()
+        print(
+            f'BNGLink Unreal USD import: segment {segment_index} vehicle {segment.vehicle_id}: '
+            f'build {build_end - segment_start:.2f}s, samples {samples_end - build_end:.2f}s, '
+            f'material variants {materials_end - samples_end:.2f}s, tracks {segment_end - materials_end:.2f}s, '
+            f'total {segment_end - segment_start:.2f}s'
+        )
 
     if not unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).save_current_level():
         raise RuntimeError('Failed to save the current level')
     if not unreal.EditorAssetLibrary.save_loaded_asset(sequence, only_if_is_dirty=False):
         raise RuntimeError(f'Failed to save {sequence.get_path_name()}')
-    print(f'BNGLink Unreal USD import: imported {path} to {sequence.get_path_name()}')
+    print(
+        f'BNGLink Unreal USD import: imported {path} to {sequence.get_path_name()} in '
+        f'{time.perf_counter() - import_start:.2f}s'
+    )
     return {'sequence': sequence, 'states': states}
 
 

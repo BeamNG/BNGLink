@@ -5,6 +5,7 @@ import os
 import socket
 import sys
 import tempfile
+import time
 import unittest
 
 import bpy
@@ -50,8 +51,11 @@ class BlenderAddonTests(unittest.TestCase):
         self.assertTrue(bpy.ops.bnglink.toggle_recording.poll())
         self.assertFalse(bpy.ops.bnglink.clear_textures_cache.poll())
 
-        beamng.sendto(HEADER.pack(HEADER_MAGIC, KIND_CONTROL, 1, 0, 1) + b'init_completed', session.comm.sock.getsockname())
-        session.poll()
+        beamng.sendto(HEADER.pack(HEADER_MAGIC, KIND_CONTROL, 1, 1, 0, 1) + b'init_completed', session.comm.sock.getsockname())
+        deadline = time.monotonic() + 0.5
+        while not session.connected and time.monotonic() < deadline:
+            session.poll()
+            time.sleep(0.005)
         self.assertTrue(session.connected)
 
         receiver.stop()

@@ -25,6 +25,10 @@ public:
     UFUNCTION(BlueprintCallable, Category = "BngLink")
     static bool UpdateTexture(UTexture2D* Texture, int64 Address, int32 ByteCount);
 
+    // Creates an in-memory texture from compressed image bytes (PNG/JPEG) at Address, skipping the asset pipeline
+    UFUNCTION(BlueprintCallable, Category = "BngLink")
+    static UTexture2D* CreateTransientTexture(int64 Address, int32 ByteCount, bool SRGB);
+
     // Registers a fixed set of prop components for batched per-frame transform updates
     // Returns a handle for ApplyPropTransforms/UnregisterPropGroup.
     UFUNCTION(BlueprintCallable, Category = "BngLink")

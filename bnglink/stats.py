@@ -5,9 +5,10 @@ import time
 
 def lap(stats, key, start):
     # stats is None outside benches; returns the start of the next lap
+    if stats is None:
+        return 0.0
     now = time.perf_counter()
-    if stats is not None:
-        stats[key] += now - start
+    stats[key] += now - start
     return now
 
 

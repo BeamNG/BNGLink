@@ -40,6 +40,8 @@ local SUBMODULES = {
   'BNGLink_DynamicTextures',
   'BNGLink_MaterialSwitches',
   'BNGLink_Realtime',
+  'BNGLink_LevelPrefs',
+  'BNGLink_Discovery',
 }
 
 local UDPComm
@@ -48,6 +50,24 @@ local InitMaterials
 local DynamicTextures
 local MaterialSwitches
 local Realtime
+local LevelPrefs
+local Discovery
+local submodulesBound = false
+
+local function bindSubmodules()
+  UDPComm = extensions.BNGLink_UDPComm
+  InitGeometry = extensions.BNGLink_InitGeometry
+  InitMaterials = extensions.BNGLink_InitMaterials
+  DynamicTextures = extensions.BNGLink_DynamicTextures
+  MaterialSwitches = extensions.BNGLink_MaterialSwitches
+  Realtime = extensions.BNGLink_Realtime
+  LevelPrefs = extensions.BNGLink_LevelPrefs
+  Discovery = extensions.BNGLink_Discovery
+  submodulesBound = UDPComm ~= nil and InitGeometry ~= nil and InitMaterials ~= nil
+      and DynamicTextures ~= nil and MaterialSwitches ~= nil and Realtime ~= nil
+      and LevelPrefs ~= nil and Discovery ~= nil
+  return submodulesBound
+end
 
 local vehicleStates = {}
 local disabledVehicleIds = {}
@@ -55,16 +75,21 @@ local initQueue = {}
 local pendingVehicleChanges = {}
 local pendingPaintUpdateVehicles = {}
 local pendingPaintDesignVehicles = {}
+local tokenVehicles = {}
+local tokenCounts = {}
+local tokenById = {}
 local pendingInitVehicleId = nil
 local initActive = false
 local deliveredKeys = {}
 
 local doRealtime = false
+local syncCamera = false
 -- CEF dashboards are dumped through a blocking GPU readback + PNG encode, polling them often costs a lot of framerate
 local smoothDashboards = false
 -- Realtime was stopped by a vehicle change and restarts once the reinit completes
 local resumeRealtimeAfterInit = false
 local layoutCheckAccum = 0
+local skinCheckAccum = 0
 local paintCheckAccum = 0
 local paintDesignSettleTimer = 0
 local plateTextureCheckAccum = 0
@@ -74,6 +99,8 @@ local simClock = 0
 local connectionClock = 0
 local lastPingSent = -math.huge
 local lastReceiverResponse = -math.huge
+local selectedEndpointId = nil
+local advancedMode = false
 
 local function newVehicleState()
   return {
@@ -104,8 +131,60 @@ local function initPending()
   return pendingInitVehicleId ~= nil or #initQueue > 0
 end
 
-local function isVehicleEnabled(vehicleId)
-  return not disabledVehicleIds[vehicleId]
+-- Levels are keyed by the loaded mission filename, empty or nil outside a level (main menu)
+local function currentLevelName()
+  local name = getMissionFilename and getMissionFilename() or nil
+  if name == nil or name == '' then
+    return nil
+  end
+  return name
+end
+
+local function compareVehicleIds(a, b)
+  return a:getId() < b:getId()
+end
+
+-- Memory keys the vehicle instance, not the model, so same-model twins toggle independently:
+-- model name plus ordinal among live vehicles of that model, ordered by id.
+local function collectVehicleSelectionTokens()
+  table.clear(tokenVehicles)
+  table.clear(tokenCounts)
+  table.clear(tokenById)
+  for i = 0, be:getObjectCount() - 1 do
+    tokenVehicles[#tokenVehicles + 1] = be:getObject(i)
+  end
+  table.sort(tokenVehicles, compareVehicleIds)
+
+  for _, vehicle in ipairs(tokenVehicles) do
+    local jbeamName = vehicle:getJBeamFilename()
+    local ordinal = tokenCounts[jbeamName] or 0
+    tokenCounts[jbeamName] = ordinal + 1
+    tokenById[vehicle:getId()] = jbeamName .. '#' .. ordinal
+  end
+  table.clear(tokenVehicles)
+  return tokenById
+end
+
+local function isVehicleEnabled(vehicle, levelName, token)
+  if disabledVehicleIds[vehicle:getId()] then
+    return false
+  end
+  return not LevelPrefs.isDisabled(levelName, token)
+end
+
+local function vehicleGroup(vehicle)
+  return vehicle.isTraffic == 'true' and 'traffic' or 'user'
+end
+
+local function groupSwitches(levelName)
+  return {
+    user = LevelPrefs.isGroupEnabled(levelName, 'user'),
+    traffic = LevelPrefs.isGroupEnabled(levelName, 'traffic'),
+  }
+end
+
+local function isVehicleSyncActive(vehicle, levelName, token, switches)
+  return isVehicleEnabled(vehicle, levelName, token) and switches[vehicleGroup(vehicle)]
 end
 
 local function linkActive()
@@ -129,7 +208,7 @@ local function completeInitIfReady()
 
   initActive = false
   UDPComm.sendControl('init_completed')
-  Realtime.sendFrame(vehicleStates, simClock)
+  Realtime.sendFrame(vehicleStates, simClock, syncCamera)
 
   if resumeRealtimeAfterInit then
     resumeRealtimeAfterInit = false
@@ -312,7 +391,7 @@ end
 local function checkPaintsAndQueueUpdates()
   for vehicleId, state in pairs(vehicleStates) do
     if state.contentReady and not pendingPaintUpdateVehicles[vehicleId]
-        and InitMaterials.paintsChanged(InitMaterials.buildPaints(scenetree.findObjectById(vehicleId)), state.cachedPaints) then
+        and InitMaterials.vehiclePaintsChanged(scenetree.findObjectById(vehicleId), state.cachedPaints) then
       pendingPaintUpdateVehicles[vehicleId] = true
     end
   end
@@ -419,6 +498,8 @@ local function resetState()
   pendingPaintDesignVehicles = {}
   pendingInitVehicleId = nil
   deliveredKeys = {}
+  layoutCheckAccum = 0
+  skinCheckAccum = 0
   paintCheckAccum = 0
   paintDesignSettleTimer = 0
   plateTextureCheckAccum = 0
@@ -436,22 +517,34 @@ local function onPaintDesignChanged()
   end
 end
 
--- The receiver answers 'ping' with 'pong', and every init with 'init vehicle <id> ok' or 'init vehicle <id> missing'
+-- The receiver answers 'ping' with 'pong', and every init with 'init vehicle <id> ok',
+-- 'init vehicle <id> missing [key ...]' or 'init vehicle <id> failed'
 local function onUdpReceive(payload)
   lastReceiverResponse = connectionClock
   if payload == 'pong' then
     return
   end
 
-  local vehicleId, status = payload:match('^init vehicle (%d+) (%a+)$')
+  local vehicleId, status, keys = payload:match('^init vehicle (%d+) (%a+)%s*(.*)$')
   vehicleId = tonumber(vehicleId)
   if not vehicleId or vehicleId ~= pendingInitVehicleId then
     return
   end
 
   if status == 'missing' then
-    log('W', logTag, string.format('BNGLink receiver missed cached data for vehicle %d, resending full init', vehicleId))
-    deliveredKeys = {}
+    if keys ~= '' then
+      local dropped = 0
+      for key in keys:gmatch('%S+') do
+        if deliveredKeys[key] then
+          deliveredKeys[key] = nil
+          dropped = dropped + 1
+        end
+      end
+      log('W', logTag, string.format('BNGLink receiver missed %d of its cached assets for vehicle %d, resending them', dropped, vehicleId))
+    else
+      log('W', logTag, string.format('BNGLink receiver missed cached data for vehicle %d, resending full init', vehicleId))
+      deliveredKeys = {}
+    end
     pendingInitVehicleId = nil
     table.insert(initQueue, 1, vehicleId)
     initActive = true
@@ -506,26 +599,41 @@ local function damageCallback(vehicleId, damage)
     return
   end
 
-  local nodeIndexById = {}
-  for index, nodeId in ipairs(state.cachedNodeIds) do
-    nodeIndexById[nodeId] = index - 1
+  local nodeIndexById = state.nodeIndexById
+
+  local brokenBeams = damage.delta and state.brokenBeams or {}
+  state.brokenBeams = brokenBeams
+  if not damage.delta then
+    state.brokenBeamKeys = {}
+    state.damagedSwitchesById = {}
   end
-  local brokenBeams = {}
+  local brokenBeamKeys = state.brokenBeamKeys or {}
+  state.brokenBeamKeys = brokenBeamKeys
   for _, beam in ipairs(damage.brokenBeams or {}) do
     local node1, node2 = nodeIndexById[beam[1]], nodeIndexById[beam[2]]
     if node1 and node2 then
-      brokenBeams[#brokenBeams + 1] = {node1, node2}
+      local key = node1 * 65536 + node2
+      if not brokenBeamKeys[key] then
+        brokenBeamKeys[key] = true
+        brokenBeams[#brokenBeams + 1] = {node1, node2}
+      end
     end
   end
-  local switches = {}
+
+  local damagedSwitchesById = state.damagedSwitchesById or {}
+  state.damagedSwitchesById = damagedSwitchesById
   for _, switch in ipairs(damage.switches or {}) do
     local materialId = state.materialIdByName[switch.material]
     if materialId then
-      switches[#switches + 1] = {id = switch.id, materialId = materialId}
+      damagedSwitchesById[switch.id] = materialId
     end
   end
+  local switches = {}
+  for switchId, materialId in pairs(damagedSwitchesById) do
+    switches[#switches + 1] = {id = switchId, materialId = materialId}
+  end
+  table.sort(switches, function(a, b) return a.id < b.id end)
   Realtime.updateDamage(state, brokenBeams, damage.hiddenProps or {}, switches)
-  MaterialSwitches.applyDamage(state, switches)
 end
 
 local function onVehicleDestroyed(vehicleId)
@@ -566,9 +674,13 @@ local function initContent()
   resetState()
   UDPComm.sendControl('session_reset')
 
+  local levelName = currentLevelName()
+  local tokens = collectVehicleSelectionTokens()
+  local switches = groupSwitches(levelName)
   for i = 0, be:getObjectCount() - 1 do
-    local vehicleId = be:getObject(i):getId()
-    if isVehicleEnabled(vehicleId) then
+    local vehicle = be:getObject(i)
+    local vehicleId = vehicle:getId()
+    if isVehicleSyncActive(vehicle, levelName, tokens[vehicleId], switches) then
       table.insert(initQueue, vehicleId)
     end
   end
@@ -581,7 +693,7 @@ local function syncContent()
     return
   end
 
-  Realtime.sendFrame(vehicleStates, simClock)
+  Realtime.sendFrame(vehicleStates, simClock, syncCamera)
 end
 
 local function updateInner(dt)
@@ -594,7 +706,7 @@ local function updateInner(dt)
   end
 
   for vehicleId, state in pairs(vehicleStates) do
-    MaterialSwitches.evaluate(vehicleId, state, dt)
+    MaterialSwitches.evaluate(vehicleId, state)
   end
 
   if not initActive then
@@ -603,8 +715,12 @@ local function updateInner(dt)
       return
     end
 
-    if checkSkinsAndReinit() then
-      return
+    skinCheckAccum = skinCheckAccum + dt
+    if skinCheckAccum >= LAYOUT_CHECK_INTERVAL then
+      skinCheckAccum = 0
+      if checkSkinsAndReinit() then
+        return
+      end
     end
 
     paintCheckAccum = paintCheckAccum + dt
@@ -643,7 +759,11 @@ local function updateInner(dt)
 end
 
 local function onUpdate(dt, dtSim)
+  if not submodulesBound then
+    return
+  end
   local t0 = Realtime.statsEnabled() and os.clockhp()
+  Discovery.update(dt)
   connectionClock = connectionClock + dt
   -- Sending while no receiver listens makes the OS report a refused connection, so only ping an active link
   if linkActive() and connectionClock - lastPingSent >= HEARTBEAT_INTERVAL then
@@ -657,7 +777,41 @@ local function onUpdate(dt, dtSim)
   end
 end
 
+local function endpointSettings(endpoint)
+  return {
+    beamngPort = UDPComm.getSettings().beamngPort,
+    receiverHost = endpoint.host,
+    receiverPort = endpoint.port,
+  }
+end
+
+local function ensureEndpointSelected()
+  if advancedMode then
+    return false
+  end
+  local endpoint = selectedEndpointId and Discovery.getEndpoint(selectedEndpointId) or nil
+  if endpoint then
+    local current = UDPComm.getSettings()
+    if current.receiverHost ~= endpoint.host or current.receiverPort ~= endpoint.port then
+      if UDPComm.configure(endpointSettings(endpoint)) then
+        lastReceiverResponse = -math.huge
+        return true
+      end
+    end
+    return false
+  end
+  selectedEndpointId = nil
+  local first = Discovery.getEndpoints()[1]
+  if first and UDPComm.configure(endpointSettings(first)) then
+    selectedEndpointId = first.id
+    lastReceiverResponse = -math.huge
+    return true
+  end
+  return false
+end
+
 local function startRealtime()
+  ensureEndpointSelected()
   if not initActive and not anyVehicleContentReady() then
     log('W', logTag, 'BNGLink sync requested before content was ready, preparing scene')
     initContent()
@@ -668,6 +822,7 @@ local function startRealtime()
   doRealtime = true
   resumeRealtimeAfterInit = false
   layoutCheckAccum = 0
+  skinCheckAccum = 0
   paintCheckAccum = 0
   plateTextureCheckAccum = 0
   cefTextureCheckAccum = 0
@@ -684,6 +839,31 @@ end
 -- Only selects the vehicles of the next init, the link itself is driven by startRealtime and resync
 local function setVehicleSyncEnabled(vehicleId, enabled)
   disabledVehicleIds[vehicleId] = not enabled or nil
+  local veh = scenetree.findObjectById(vehicleId)
+  if veh then
+    LevelPrefs.setDisabled(currentLevelName(), collectVehicleSelectionTokens()[vehicleId], not enabled)
+  end
+end
+
+local function setAllVehiclesSyncEnabled(enabled)
+  local levelName = currentLevelName()
+  local tokensById = collectVehicleSelectionTokens()
+  local tokens = {}
+  for i = 0, be:getObjectCount() - 1 do
+    local vehicle = be:getObject(i)
+    local vehicleId = vehicle:getId()
+    disabledVehicleIds[vehicleId] = not enabled or nil
+    tokens[#tokens + 1] = tokensById[vehicleId]
+  end
+  LevelPrefs.setDisabledMany(levelName, tokens, not enabled)
+end
+
+local function setGroupSyncEnabled(group, enabled)
+  LevelPrefs.setGroupEnabled(currentLevelName(), group, enabled)
+end
+
+local function setSyncCamera(enabled)
+  syncCamera = enabled == true
 end
 
 local function setSmoothDashboards(enabled)
@@ -692,17 +872,18 @@ local function setSmoothDashboards(enabled)
 end
 
 local function resync()
+  ensureEndpointSelected()
   local wasRealtime = doRealtime
   stopRealtime()
   resumeRealtimeAfterInit = wasRealtime
   initContent()
 end
 
-local function setConnectionSettings(connectionSettings)
+local function applyConnection(connectionSettings, endpointId)
   if not UDPComm.configure(connectionSettings) then
     return false
   end
-
+  selectedEndpointId = endpointId
   lastReceiverResponse = -math.huge
   if linkActive() then
     resync()
@@ -710,31 +891,73 @@ local function setConnectionSettings(connectionSettings)
   return true
 end
 
+local function selectEndpoint(endpointId)
+  local endpoint = Discovery.getEndpoint(endpointId)
+  if not endpoint then
+    return false
+  end
+  return applyConnection(endpointSettings(endpoint), endpointId)
+end
+
+local function setAdvancedMode(enabled)
+  advancedMode = enabled == true
+  LevelPrefs.setAdvancedMode(advancedMode)
+  if not advancedMode and ensureEndpointSelected() and linkActive() then
+    resync()
+  end
+end
+
+local function setConnectionSettings(connectionSettings)
+  return applyConnection(connectionSettings, nil)
+end
+
 local function getUiState()
   local drivenVehicleId = be:getPlayerVehicleID(0)
   local vehicles = {}
+  local levelName = currentLevelName()
+  local tokens = collectVehicleSelectionTokens()
+  local switches = groupSwitches(levelName)
   for i = 0, be:getObjectCount() - 1 do
     local vehicle = be:getObject(i)
     local vehicleId = vehicle:getId()
     local jbeamName = vehicle:getJBeamFilename()
     local model = core_vehicles.getModel(jbeamName).model
+    local enabled = isVehicleEnabled(vehicle, levelName, tokens[vehicleId])
+    local group = vehicleGroup(vehicle)
     vehicles[#vehicles + 1] = {
       id = vehicleId,
       name = model and model.Name or jbeamName,
-      enabled = isVehicleEnabled(vehicleId),
+      enabled = enabled,
+      active = enabled and switches[group],
       driven = vehicleId == drivenVehicleId,
+      group = group,
     }
   end
 
   local connectionSettings = UDPComm.getSettings()
+  local selectedEndpoint = selectedEndpointId and Discovery.getEndpoint(selectedEndpointId) or nil
+  if selectedEndpointId and not selectedEndpoint then
+    selectedEndpointId = nil
+  end
+  local connectedTo = connectionSettings.receiverHost .. ':' .. connectionSettings.receiverPort
+  if not advancedMode and selectedEndpoint then
+    connectedTo = selectedEndpoint.name .. ' (' .. selectedEndpoint.address .. ')'
+  end
   return {
     connected = linkActive() and connectionClock - lastReceiverResponse <= CONNECTION_TIMEOUT,
-    connectedTo = connectionSettings.receiverHost .. ':' .. connectionSettings.receiverPort,
+    connectedTo = connectedTo,
     connection = connectionSettings,
+    advancedMode = advancedMode,
+    endpoints = Discovery.getEndpoints(),
+    selectedEndpointId = selectedEndpointId,
+    version = Discovery.getVersion(),
     vehicles = vehicles,
     liveSync = doRealtime,
     resyncing = initActive,
+    syncCamera = syncCamera,
     smoothDashboards = smoothDashboards,
+    bandwidth = UDPComm.getBandwidthStats(),
+    groupSwitches = switches,
   }
 end
 
@@ -750,18 +973,19 @@ local function onExtensionLoaded()
   extensions.load('core_vehicleBridge')
   extensions.load('core_skiaTemplate')
 
-  UDPComm = extensions.BNGLink_UDPComm
-  InitGeometry = extensions.BNGLink_InitGeometry
-  InitMaterials = extensions.BNGLink_InitMaterials
-  DynamicTextures = extensions.BNGLink_DynamicTextures
-  MaterialSwitches = extensions.BNGLink_MaterialSwitches
-  Realtime = extensions.BNGLink_Realtime
+  if not bindSubmodules() then
+    log('E', logTag, 'Failed to load all BNGLink submodules')
+    return
+  end
 
+  advancedMode = LevelPrefs.getAdvancedMode()
   UDPComm.setOnReceive(onUdpReceive)
 end
 
 local function onExtensionUnloaded()
-  UDPComm.setOnReceive(nil)
+  if UDPComm then
+    UDPComm.setOnReceive(nil)
+  end
   for vehicleId in pairs(vehicleStates) do
     local veh = scenetree.findObjectById(vehicleId)
     if veh then
@@ -770,6 +994,7 @@ local function onExtensionUnloaded()
   end
   resetState()
   initActive = false
+  submodulesBound = false
   for i = #SUBMODULES, 1, -1 do
     extensions.unload(SUBMODULES[i])
   end
@@ -795,7 +1020,12 @@ M.startRealtime = startRealtime
 M.stopRealtime = stopRealtime
 M.resync = resync
 M.setVehicleSyncEnabled = setVehicleSyncEnabled
+M.setAllVehiclesSyncEnabled = setAllVehiclesSyncEnabled
+M.setGroupSyncEnabled = setGroupSyncEnabled
+M.setSyncCamera = setSyncCamera
 M.setSmoothDashboards = setSmoothDashboards
+M.selectEndpoint = selectEndpoint
+M.setAdvancedMode = setAdvancedMode
 M.setConnectionSettings = setConnectionSettings
 M.getUiState = getUiState
 M.materialValuesCallback = materialValuesCallback

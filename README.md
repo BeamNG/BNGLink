@@ -64,27 +64,6 @@ Always use the three files from the same release. Parts from different releases 
 
 ### Blender
 
-#### 1. Install Numba
-
-The add-on uses the Numba Python package to deform the vehicles fast enough. Blender does not include it, so you need to install it once into Blender's own Python.
-
-1. Close Blender if it is open.
-2. Open a Command Prompt, PowerShell or Terminal window.
-3. Install Numba in Blender's integrated Python. Adjust the path to your Blender installation and version. Default for Windows is:
-   ```
-     "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" -m pip install numba
-   ```
-
-If the installation defaults to your generic python user folder, you can copy the following folders from your site-packages folder to the lib folder in Blender's Python folder :
-
-- numba
-- llvmlite
-- llvmlite.libs
-
-To check the installation, start Blender, open the **Scripting** workspace and type `import numba` in the Python console. No error message means it worked.
-
-#### 2. Install the add-on
-
 1. Start Blender.
 2. Open **Edit > Preferences > Add-ons**.
 3. In the drop-down menu at the top right, choose **Install from Disk** and select `bnglink_blender.zip`.
@@ -93,15 +72,15 @@ To check the installation, start Blender, open the **Scripting** workspace and t
 
 ### Unreal Engine
 
-#### 1. Install NumPy and Numba
+#### 1. Install NumPy
 
-The plugin uses the NumPy and Numba Python packages. Unreal does not include them, so you need to install them once into Unreal's Python.
+The plugin uses the NumPy Python package. Unreal does not include it, so you need to install it once into Unreal's Python.
 
 1. Close Unreal Editor.
 2. Open a Command Prompt, PowerShell or Terminal window.
-3. Install numpy and numba in Unreal's integrated Python. Adjust the path to your Unreal installation and version. Default for Windows is:
+3. Install NumPy in Unreal's integrated Python. Adjust the path to your Unreal installation and version. Default for Windows is:
    ```
-     "C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\ThirdParty\Python3\Win64\python.exe" -s -m pip install numpy numba
+     "C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\ThirdParty\Python3\Win64\python.exe" -s -m pip install numpy
    ```
 
 #### 2. Install the plugin
@@ -127,37 +106,45 @@ If you close the BNGLink panel, reopen it with **File > Execute Python Script** 
 
 ### Configuration
 
-BeamNG and the receiver (Blender or Unreal) talk to each other over the network on two ports:
+BNGLink discovers running receivers automatically. Start the receiver in Blender or Unreal, then pick it by name in the BeamNG **BNGLink** tab.
+
+Receivers advertise themselves as:
+
+- `Blender - <file name>`
+- `UE5 - <project name>`
+- `Python - <script name>`
+
+BeamNG also shows the receiver's BNGLink version. A version mismatch is shown as a warning, but the receiver stays selectable.
+
+Manual IP and port settings are still available from the **Advanced** toggle on both sides. The toggle is remembered the next time you start the tool.
+
+BeamNG and the receiver (Blender or Unreal) talk to each other over the network on these UDP ports:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | BeamNG port | `6000` | Port BeamNG listens on, for the receiver's replies |
-| Receiver IP | `127.0.0.1` | Address of the computer running Blender or Unreal |
 | Receiver port | `6001` | Port the receiver listens on, for the vehicles |
+| Discovery port | `6002` | Port BeamNG listens on for receiver beacons |
 
 **Everything on one computer:** keep the defaults. Nothing to configure.
 
 **BeamNG and the receiver on two computers:**
 
-| Where | Field | Value |
-| --- | --- | --- |
-| BeamNG, BNGLink tab | Receiver IP | IP address of the Blender or Unreal computer, for example `192.168.1.20` |
-| Blender or Unreal, BNGLink panel | BeamNG IP | IP address of the BeamNG computer, for example `192.168.1.10` |
-| Blender or Unreal, BNGLink panel | Receiver IP | IP address of the Blender or Unreal computer, or `0.0.0.0` to listen on every network |
+Use the receiver dropdown first. If your network or firewall blocks broadcast discovery, enable **Advanced** and enter the receiver computer's IP address manually in BeamNG.
 
 Also make sure that:
 
 - The ports match on both sides.
-- You use IP addresses, not computer names. The receiver ignores data that does not come from the exact BeamNG IP and port it is set to.
-- The firewall allows incoming UDP traffic on port `6000` on the BeamNG computer, and on port `6001` on the receiver computer.
+- The firewall allows incoming UDP traffic on port `6000` and `6002` on the BeamNG computer, and on port `6001` on the receiver computer.
 
-**Changing the defaults:** settings are not saved by BeamNG or by the Unreal panel. They return to their defaults on the next start. Blender saves them in the `.blend` file. To change the defaults everywhere, set these environment variables before starting the applications:
+**Changing the defaults:** set these environment variables before starting the applications:
 
 | Variable | Default | Used by |
 | --- | --- | --- |
 | `BNGLINK_HOST` | `127.0.0.1` | Default IP address on both sides |
 | `BNGLINK_BEAMNG_PORT` | `6000` | BeamNG port on both sides |
 | `BNGLINK_RECEIVER_PORT` | `6001` | Receiver port on both sides |
+| `BNGLINK_DISCOVERY_PORT` | `6002` | Discovery beacon port on both sides |
 | `BNGLINK_TAKES_DIR` | `<your user folder>\BNGLink\takes` | Default folder for USD takes in Blender and Unreal |
 
 ### Realtime link
@@ -171,13 +158,13 @@ Also make sure that:
 - **Blender:** in the 3D viewport sidebar (**N**), open the **BNGLink** tab and click **Start receiver**.
 - **Unreal:** in the **BNGLink** panel, click **Start receiver**.
 
-Only one receiver can run on a computer at a time. The connection settings are locked while the receiver runs, stop it to change them.
+The IP and port fields are disabled by default because discovery handles them. Enable **Advanced** to edit them manually. The connection settings are locked while the receiver runs, stop it to change them.
 
 #### 2. Start the link from BeamNG
 
 1. Load a level and spawn your vehicles.
 2. Press **Esc** and open the **BNGLink** tab.
-3. Click **Start live sync**.
+3. Choose the receiver from the dropdown, then click **Start live sync**.
 
 BeamNG sends the vehicles one by one. The button next to it shows **Resyncing...** in the meantime. The vehicles then appear in Blender or Unreal and follow BeamNG live. The status at the top of the tab shows **Connected to ...** as long as the receiver answers.
 
@@ -191,7 +178,7 @@ In your Blender/Unreal scene, you can move the BeamNG empty to move the scene or
 | Control                   | What it does                                                                                                                                        |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Status                    | **Connected to** `<IP>:<port>` when the receiver answers, **Disconnected** otherwise.                                                               |
-| Connection settings       | BeamNG port, receiver IP and receiver port. Changes apply when you leave the field or press Enter, and restart the link if it is running.           |
+| Connection settings       | Discovered receivers by name. **Advanced** shows BeamNG port, receiver IP and receiver port. Manual changes apply when you leave the field or press Enter, and restart the link if it is running. |
 | Smooth digital dashboards | Updates digital dashboard screens 24 times per second instead of 4. **This can significantly reduce BeamNG's framerate.**                           |
 | Vehicles                  | Every vehicle in the scene, with the one you drive highlighted. Turn a vehicle off to leave it out. The change applies on the next **Resync link**. |
 | Start / Stop live sync    | Starts or stops streaming. When stopped, the vehicles stay in Blender or Unreal in their last position.                                             |
@@ -205,7 +192,7 @@ When BeamNG runs without its user interface (for example when started with `-hea
 -- Load the mod (only needed when the BeamNG user interface is not running)
 extensions.load('BNGLink_BNGLink')
 
--- Optional: change the connection settings
+-- Optional: change the connection settings manually, like Advanced mode in the UI
 extensions.BNGLink_BNGLink.setConnectionSettings({beamngPort = 6000, receiverHost = '192.168.1.20', receiverPort = 6001})
 
 -- Start, stop and resync the link
@@ -276,11 +263,10 @@ Use the same BNGLink release for all parts.
 
 ## Known limitations
 
-- **Vehicles only.** The level, terrain, environment, camera, particles (smoke, sparks, dust) and sounds are not transferred.
+- **Vehicles and camera only.** The level, terrain, environment, particles (smoke, sparks, dust) and sounds are not transferred.
 - **New vehicles are not added automatically.** Click **Resync link** after spawning vehicles or loading another level. Removed vehicles disappear automatically.
-- **Every vehicle is sent**, including traffic and parked vehicles. Many vehicles make the scene transfer longer and the link heavier. Turn off the ones you don't need in the vehicle list.
-- **One receiver at a time.** BeamNG sends to one receiver, and only one receiver can run per computer and port.
-- **Settings are not saved** in BeamNG and in the Unreal panel. See [Configuration](#configuration).
+- **Many vehicles make the scene transfer longer and the link heavier.** Traffic vehicles are off by default, enable or disable individual vehicles and groups in the vehicle list.
+- **One receiver at a time.** BeamNG sends to one selected receiver. Multiple receivers can advertise, but only one is selected at a time.
 - **Blender textures live outside the** `.blend` **file.** They are stored in the add-on's `bng_textures` folder. Use **File > External Data > Pack Resources** before moving or sharing a `.blend` file. **Clear textures cache** deletes the textures of every vehicle that is not in the current scene, including those used by other saved `.blend` files.
 - **The link uses unencrypted UDP without authentication.** Use it on a trusted local network only.
 
@@ -288,12 +274,11 @@ Use the same BNGLink release for all parts.
 
 | Problem | Solution |
 | --- | --- |
-| BeamNG stays **Disconnected** | Start the receiver first, check the IP addresses and ports on both sides, and check the firewall. |
+| BeamNG stays **Disconnected** | Start the receiver first, select it in the dropdown, and check the firewall. If the receiver does not appear, use **Advanced** and enter the IP address manually. |
 | Blender or Unreal reports *"Could not bind BNGLink receiver"* | Another receiver already uses the port. Stop it, or close the other Blender or Unreal instance. |
 | A vehicle is missing in Blender or Unreal | Check that it is enabled in the BeamNG vehicle list, then click **Resync link**. |
 | The scene looks out of date after restarting Blender or Unreal | Click **Resync link** in BeamNG. |
-| Blender: *"No module named 'numba'"* in the system console | Numba is not installed in Blender's Python. See [Install Numba](#1-install-numba). |
-| Unreal: the BNGLink panel does not open | Check the **Output Log** for errors. Usually NumPy or Numba is missing, or the plugin was not compiled. |
+| Unreal: the BNGLink panel does not open | Check the **Output Log** for errors. Usually NumPy is missing, or the plugin was not compiled. |
 | Loading takes is greyed out | Blender: use an official Blender build, which includes USD support. Unreal: enable the **USD Importer** plugin. |
 
 BeamNG logs BNGLink messages in `beamng.log` in the BeamNG user folder. Blender prints them in the system console (**Window > Toggle System Console**) and Unreal in the **Output Log**.

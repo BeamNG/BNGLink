@@ -306,15 +306,16 @@ def _blend_palette(g, data_type, substrate, paint, mask, palette_on_top):
 
 def _palette_paint(g, bsdf, material_def, paint_def, paints, layers):
     # Connects metallic, roughness and coat, returns the base color
-    base_color_factor = material_def.get('baseColorFactor')
-    if material_def.get('baseColorTexture') is None:
+    substrate = material_def['layers'][paint_def.get('substrateLayer', 0)]
+    base_color_factor = substrate.get('baseColorFactor')
+    if substrate.get('baseColorTexture') is None:
         substrate_base = g.rgb(_rgba(base_color_factor)) if base_color_factor is not None else g.rgb()
     else:
-        substrate_base = g.texture(material_def['baseColorTexture'], False, material_def.get('baseColorUseUV1')).outputs['Color']
+        substrate_base = g.texture(substrate['baseColorTexture'], False, substrate.get('baseColorUseUV1')).outputs['Color']
         if base_color_factor is not None:
             substrate_base = g.mul_color(substrate_base, g.rgb(_rgba(base_color_factor)))
-    substrate_metallic = _substrate_channel(g, material_def, 'metallic', 0.0)
-    substrate_roughness = _substrate_channel(g, material_def, 'roughness', 0.5)
+    substrate_metallic = _substrate_channel(g, substrate, 'metallic', 0.0)
+    substrate_roughness = _substrate_channel(g, substrate, 'roughness', 0.5)
 
     weights = _palette_weights(g, g.texture(paint_def['paletteTexture'], True, paint_def['paletteUseUV1']))
     color = _blend_paint_color(g, weights, paints, paint_def['paletteBaseColor'])

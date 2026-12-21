@@ -29,6 +29,7 @@ class BenchSink:
             {'init': self.on_init},
             self.log,
             on_payload=self.on_payload,
+            endpoint_name='Python - bench_sink',
         )
         self.sync_writer = None
         self.reset_run()

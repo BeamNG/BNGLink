@@ -54,7 +54,7 @@ The playback frame rate is chosen when the take is read. `bngusd.reader.Take(pat
 ### Coordinate conventions
 
 - All positions are in meters, Z up, in BeamNG's world axes.
-- **Vehicles are stored relative to their own position.** Vehicle prims have no transform op: node positions, deformed points and prop transforms are relative to the vehicle position sampled in `bng:origin`. Translate by `bng:origin` to get world positions.
+- **Vehicles are stored relative to their own position.** Vehicle prims have no transform op: node positions and prop transforms are relative to the vehicle position sampled in `bng:origin`. Translate by `bng:origin` to get world positions.
 - UVs follow the USD convention: `st = (u, 1 - v)` of the BeamNG UVs.
 - Meshes are triangle lists.
 
@@ -68,7 +68,7 @@ The playback frame rate is chosen when the take is read. `bngusd.reader.Take(pat
 ├── Vehicle_<id>                         Xform, vehicle segment
 │   ├── Body                             Xform
 │   │   └── <part name>                  Mesh, skinned body part
-│   ├── Nodes                            Points, skinned takes only
+│   ├── Nodes                            Points (with `bng:nodeIds` and `bng:initNodes`)
 │   └── Props                            Xform
 │       └── <prop name>_<index>          Xform, time-sampled matrix
 │           └── Mesh                     Mesh
@@ -87,7 +87,7 @@ A segment is one vehicle from its init until it is reinitialized (for example af
 | --- | --- | --- | --- |
 | `bng:vehicleId` | `int` | | BeamNG object id |
 | `bng:geometryKey` | `string` | | Geometry key from the vehicle init |
-| `bng:mode` | `string` | | `skinned` or `baked`, see [Skinned and baked takes](#skinned-and-baked-takes) |
+| `bng:mode` | `string` | | `skinned` |
 | `bng:endFrame` | `int` | | First frame after the segment (exclusive end) |
 | `bng:init` | `string` | | Compact JSON of the decoded init: `vehicle_id`, `geometry_key`, `node_ids`, `materials`, `paints`, and `textures` without their data |
 | `bng:origin` | `float3` | yes | Vehicle world position |
@@ -124,8 +124,12 @@ Body parts and prop meshes share the same attributes:
 | `primvars:bng:tangents` | vertex | Tangents as `float4`, `w` = handedness. In skin axes `(x, z, -y)`, not converted to stage axes. |
 | `primvars:bng:materialIds` | uniform | Material id per triangle, index into the vehicle's materials |
 | `primvars:bng:switchIds` | uniform | Material switch id per triangle, `-1` when static |
+| `primvars:bng:skinNodes` | vertex | Body parts only: `int4` skin locator node indices `(ref, px, py, pz)`, `-1` when `pz` is invalid |
+| `primvars:bng:skinCoords` | vertex | Body parts only: `float3` skin local coordinates `(u, v, w)` |
 
 Each mesh is bound to the material with its lowest material id, as a preview for generic USD viewers. The full per-triangle assignment is in `primvars:bng:materialIds`.
+
+**Nodes** (`<segment>/Nodes`) is a `Points` prim holding the time-sampled sync node positions (`points`), `bng:nodeIds` (`int[]`, sync node order), and `bng:initNodes` (`point3f[]`, bind-pose node positions in BeamNG space).
 
 **Props** are rigid. Each `Props/<prop name>_<index>` Xform carries one time-sampled matrix transform op, already computed as `bindMatrix * inverse(liveInitMatrix) * liveMatrix` from the [protocol](Protocol%20Description.md#realtime-sync). Its `Mesh` child has a `bng:pid` attribute with the BeamNG prop id, matching `bng:hiddenProps`.
 

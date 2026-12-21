@@ -5,6 +5,7 @@ Reference for the UDP protocol between BeamNG and a receiver (Blender, Unreal, o
 - [Overview](#overview)
 - [Conventions](#conventions)
 - [Transport](#transport)
+- [Discovery](#discovery)
 - [Control messages](#control-messages)
 - [Vehicle init](#vehicle-init)
 - [Updates](#updates)
@@ -20,9 +21,10 @@ Axis, unit and material conversions are the receiver's job.
 | Endpoint | Default address | Listens for |
 | --- | --- | --- |
 | BeamNG | UDP port `6000`, all interfaces | Chunk acks, init replies, `pong` |
+| BeamNG discovery | UDP port `6002`, all interfaces | Receiver beacons |
 | Receiver | UDP `127.0.0.1:6001` | Everything else |
 
-BeamNG sends every datagram from its listening socket, so the source address of a BeamNG datagram is always the BeamNG endpoint address. The defaults can be changed from the BeamNG UI, the receiver UI or the `BNGLINK_HOST`, `BNGLINK_BEAMNG_PORT` and `BNGLINK_RECEIVER_PORT` environment variables (see the README).
+BeamNG sends every datagram from its listening socket, so the source address of a BeamNG datagram is always the BeamNG endpoint address. The defaults can be changed from the BeamNG UI, the receiver UI or the `BNGLINK_HOST`, `BNGLINK_BEAMNG_PORT`, `BNGLINK_RECEIVER_PORT` and `BNGLINK_DISCOVERY_PORT` environment variables (see the README).
 
 ### Messages
 
@@ -41,9 +43,9 @@ Receiver to BeamNG:
 
 | Message | Payload | Meaning |
 | --- | --- | --- |
-| Chunk ack | `BNGA` + `u32` transfer id + `u32` chunk | One bulk chunk was received |
+| Chunk ack | `BNGA` + `u64` session token + `u32` transfer id + `u32` chunk | One bulk chunk was received |
 | Init ok | `init vehicle <id> ok` | The vehicle is built. BeamNG sends the next init. |
-| Init missing | `init vehicle <id> missing` | The init references a cached asset the receiver does not have |
+| Init missing | `init vehicle <id> missing [key ...]` | The init references cached assets the receiver does not have. The keys name which are missing |
 | Init failed | `init vehicle <id> failed` | The receiver could not build the vehicle and skipped it |
 | Pong | `pong` | Answer to a `ping` control message |
 
@@ -115,37 +117,41 @@ Meshes are triangle lists. With `I` the index count:
 
 ### Datagram header
 
-Every datagram from BeamNG starts with a 17 byte header:
+Every datagram from BeamNG starts with a 28 byte header:
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | 4 bytes | `magic` | `BNG1` |
 | 4 | `u8` | `kind` | Channel: `0` stream, `1` bulk, `2` control, `3` update |
-| 5 | `u32` | `transferId` | Transfer id, see below |
-| 9 | `u32` | `chunk` | Zero-based chunk index |
-| 13 | `u32` | `count` | Number of chunks in the transfer |
-| 17 | bytes | `payload` | Chunk data, at most 42000 bytes |
+| 5 | 3 bytes | `pad` | Zero padding so chunk payloads start 4-byte aligned |
+| 8 | `u64` | `sessionToken` | Non-zero per-session random token |
+| 16 | `u32` | `transferId` | Transfer id, see below |
+| 20 | `u32` | `chunk` | Zero-based chunk index |
+| 24 | `u32` | `count` | Number of chunks in the transfer |
+| 28 | bytes | `payload` | Chunk data, at most 1372 bytes (1400 bytes on the wire) |
 
-A message is sent as one **transfer**, split into `count` chunks of up to 42000 bytes. The receiver concatenates chunks `0..count-1` in order to get the transfer payload.
+A message is sent as one **transfer**, split into `count` chunks of up to 1372 bytes. The receiver concatenates chunks `0..count-1` in order to get the transfer payload.
 
 Transfer ids come from one counter shared by all channels. It starts at 1 when the sender loads and increments with every transfer. A receiver that gets transfer id 1 after higher ids treats it as a sender restart and drops everything it knew about older transfers.
 
 ### Receiver rules
 
-- Ignore datagrams with a wrong magic, an unknown kind, `count == 0`, `chunk >= count` or a payload larger than 42000 bytes.
+- Ignore datagrams with a wrong magic, an unknown kind, `sessionToken == 0`, `count == 0`, `chunk >= count` or a payload larger than 1372 bytes.
+- When `sessionToken` changes, drop in-flight chunks and cached transfer state for the old session and switch to the new token.
 - Ignore transfers larger than 256 MB in total.
 - Ignore a transfer older than the last completed transfer of the same channel. Starting a newer transfer on a channel drops the incomplete older one.
 - Drop incomplete transfers after 5 seconds without a new chunk.
 
 ### Channels
 
-**Bulk** is reliable. BeamNG sends one bulk transfer at a time, keeps up to 128 unacked chunks in flight, sends at most 2 MB per frame and resends a chunk that was not acked within 0.1 s. The receiver acks every bulk chunk it gets, including duplicates, to the source address of the datagram:
+**Bulk** is reliable. BeamNG sends one bulk transfer at a time, keeps up to 512 unacked chunks in flight, sends at most 2 MB per frame and resends a chunk that was not acked within 0.1 s. The receiver acks every bulk chunk it gets, including duplicates, to the source address of the datagram:
 
 | Offset | Type | Field |
 | --- | --- | --- |
 | 0 | 4 bytes | `BNGA` |
-| 4 | `u32` | `transferId` |
-| 8 | `u32` | `chunk` |
+| 4 | `u64` | `sessionToken` |
+| 12 | `u32` | `transferId` |
+| 16 | `u32` | `chunk` |
 
 Acks that do not match a chunk in flight are ignored. The transfer is done once every chunk is acked.
 
@@ -167,6 +173,35 @@ Bulk and update payloads start with JSON metadata:
 The metadata `type` field selects the message: `paint_update`, `texture_update`, `material_update`, or no `type` for a vehicle init. Stream and control payloads are not framed.
 
 Receivers should reject JSON metadata larger than 16 MiB, invalid counts, indices or binary ranges, and payloads with missing or trailing data.
+
+## Discovery
+
+Discovery is a small UDP beacon that lets BeamNG show receivers by name instead of requiring a receiver IP address.
+
+Receivers send one unfragmented datagram to `127.0.0.1:6002` and `255.255.255.255:6002` when they start, then every 1.5 seconds while they run:
+
+```
+BNGD{"id":"abcd1234","name":"Blender - car","version":"1.1.0","port":6001}
+```
+
+Fields:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | string | Receiver run id, 8 hex characters in the bundled endpoints |
+| `name` | string | Human-readable receiver name shown in BeamNG |
+| `version` | string | BNGLink release version |
+| `port` | number | UDP port the receiver listens on for BNG1 datagrams |
+
+BeamNG uses the source IP address of the beacon plus `port` as the receiver address. This avoids guessing which local network interface Blender or Unreal should advertise.
+
+When a receiver closes cleanly, it sends:
+
+```
+BNGD{"id":"abcd1234","bye":true}
+```
+
+BeamNG removes endpoints when it receives `bye` or when no beacon for the same `id` arrives for 5 seconds. Malformed beacons and beacons larger than 1024 bytes are ignored. Discovery is unauthenticated and is intended for trusted local networks, like the rest of the BNGLink UDP protocol.
 
 ## Control messages
 
@@ -220,11 +255,11 @@ BeamNG remembers the keys of every confirmed init. When a key was already delive
 
 The receiver resolves these from its cache. Dynamic textures always carry their data.
 
-A receiver that does not know a referenced key replies `init vehicle <id> missing`. BeamNG then forgets every delivered key and resends that vehicle in full. `session_reset` clears the cache on both sides.
+A receiver that does not know referenced keys replies `init vehicle <id> missing` followed by every missing key, space separated. BeamNG drops those keys from its delivered set and resends the vehicle, so the known assets travel as descriptors again. A reply without keys, or one too large to list them, makes BeamNG forget every delivered key and resend that vehicle in full. `session_reset` clears the cache on both sides.
 
 ### Binary body
 
-1. When the geometry is included: one part block per `geometry.parts[]` entry, then one prop block per `geometry.props[]` entry.
+1. When the geometry is included: `len(nodeIds) * 3` float32 initial node positions (`initNodes`, relative to the vehicle position in `nodeIds` order), then one part block per `geometry.parts[]` entry, then one prop block per `geometry.props[]` entry.
 2. The texture blob: the data of every texture descriptor with an `offset`, in descriptor order. Offsets are relative to the start of the blob.
 
 **Part block** (`V = uniqueVertCount`, `I = indexCount`):
@@ -268,7 +303,7 @@ The part of a coordinate inside `[0, 1]` scales with its axis, the part outside 
 
 ### Materials
 
-Every material has `id`, `name`, `sourceName`, `pbr15`, `layers`, `blendOp`, `transparent`, `zWrite`, `alphaTest`, `alphaRef`, `opacityFactor` and `doubleSided`. `id` equals the material's index in `materials[]`.
+Every material has `id`, `name`, `sourceName`, `pbr15`, `layers`, `blendOp`, `transparent`, `zWrite`, `alphaTest`, `alphaRef` and `doubleSided`. `id` equals the material's index in `materials[]`.
 
 Conventions for the fields below:
 
@@ -291,10 +326,8 @@ Conventions for the fields below:
 
 **Paint.** Painted materials have a `paint` object. Their base color comes from the vehicle paint slots:
 
-- `mode = "palette"`: `paletteTexture`, `colorMapTexture`, `opacityTexture`, `clearCoatTexture`, `paletteOnTop`, the `palette*` flags selecting which channels the palette drives, `paintMetallicFactor`, `paintRoughnessFactor`, `clearCoatFactor`, `clearCoatRoughnessFactor`, `baseColorFactor`, `opacityFactor` and UV flags.
+- `mode = "palette"`: `substrateLayer` (0-based index into `layers[]`), `firstOverlayLayer`, `paletteTexture`, `colorMapTexture`, `opacityTexture`, `clearCoatTexture`, `paletteOnTop`, the `palette*` flags selecting which channels the palette drives, `paintMetallicFactor`, `paintRoughnessFactor`, `clearCoatFactor`, `clearCoatRoughnessFactor`, `baseColorFactor`, `opacityFactor` and UV flags.
 - `mode = "instance"`: `colorMapTexture` and `diffuseUseUV1`.
-
-**Top-level summary.** The material also repeats the main surface maps at the top level (`baseColorTexture`, `normalTexture`, `metallicTexture`, `roughnessTexture`, `emissiveTexture`, `opacityTexture` and their factors). Unpainted PBR 1.5 materials with a skin stage also get a `skinOverlay` with `colorTexture`, `opacityTexture` and UV flags. The bundled receivers build materials from `layers` and `paint`, and only read the top-level base color.
 
 **Switch variants.** Materials referenced by material switches (`off`, `on` and `on_intense` light variants, damaged variants) are appended after the mesh materials.
 
@@ -353,9 +386,8 @@ Each switch changes the material of the triangles tagged with that switch id:
 | `id` | Material switch id, as in the mesh switch ids (without the `+ 1`) |
 | `materialId` | Index into `materials[]`. Omitted to restore the triangles' base material. |
 | `emissiveScale` | Light intensity, from `0` (off) to `1` (fully on). Headlights are further scaled by `0.25` on low beam and `2` on high beam. |
-| `damaged` | `true` for a damage override, `false` to remove one. Absent for normal switch changes. |
 
-Only switches that changed since the last update are sent. Damage overrides take priority over normal switch states and are also repeated in every [sync frame](#realtime-sync).
+Only switches that changed since the last update are sent. Damage overrides are carried exclusively in each [sync frame](#realtime-sync) (`damagedSwitches`) and take priority over normal switch states.
 
 ## Realtime sync
 
@@ -393,6 +425,22 @@ Then for each vehicle:
 
 **Simulation time.** `simTime` accumulates the game's simulation time step, so it stops while the simulation is paused and slows down in slow motion. Receivers can use it to time recordings on the game's clock instead of their receive time.
 
+### Optional camera trailer
+
+When **Sync camera** is enabled in BeamNG, a 56-byte camera block is sent after the last vehicle:
+
+| Type | Count | Content |
+| --- | --- | --- |
+| `char` | 4 | Magic `CAM1` |
+| `f32` | 3 | Camera world position `(x, y, z)` in meters |
+| `f32` | 4 | Camera orientation quaternion `(x, y, z, w)` in standard active Hamilton form (`q * v * q^-1`) in BeamNG axes (`+Y` forward, `+X` right, `+Z` up) |
+| `f32` | 1 | Vertical field of view, degrees |
+| `f32` | 1 | Focus distance in meters (0 when DoF is disabled) |
+| `f32` | 1 | Aperture f-number (0 when DoF is disabled) |
+| `f32` | 1 | Aperture blades count (0 when DoF is disabled) |
+| `f32` | 1 | Anamorphic squeeze ratio (1.0 for spherical) |
+| `u32` | 1 | Flags (`bit 0` = depth of field enabled) |
+
 ## Python reference receiver
 
 The `bnglink` package implements the receiver side:
@@ -426,18 +474,20 @@ while True:
 
 ### Handlers
 
-Handlers are called as `handler(session, data)` and keyed by message name: `session_reset`, `vehicle_removed`, `init`, `paint_update`, `texture_update`, `material_update`, `sync`. Other control messages are logged. An exception in a handler is logged and does not stop the session. For `init`, it removes the vehicle and replies `failed`.
+Handlers are called as `handler(session, data)` and keyed by message name: `session_reset`, `vehicle_removed`, `init`, `paint_update`, `texture_update`, `material_update`, `sync`, `camera`. Other control messages are logged. An exception in a handler is logged and does not stop the session. For `init`, it removes the vehicle and replies `failed`.
 
 ### Decoded objects
 
-`init`: `vehicle_id`, `geometry_key`, `node_ids`, `parts`, `props`, `materials`, `textures`, `paints`.
+`init`: `vehicle_id`, `geometry_key`, `node_ids`, `init_nodes [N, 3]`, `parts`, `props`, `materials`, `textures`, `paints`.
 
 - Part: `name`, `verts`, `normals`, `tangents` (all three in skin axes), `faces`, `uvs`, `uvs2`, `material_ids`, `switch_ids` (`-1` when static), and the skin arrays `ref_idx`, `px_idx`, `py_idx`, `pz_idx`, `pz_valid`, `coords_clipped`, `coords_residual`, with node ids mapped to sync node indices.
 - Prop: the same mesh fields, plus `pid`, `bind_matrix` and `live_init_matrix`.
-- Texture: `key`, `name`, `mime`, `data`.
+- Texture: `key`, `name`, `mime`, `data`, `content_hash`.
 - Material: the metadata object, plus a `cache_key` so identical materials can be shared across vehicles.
 
 `sync`: a list of `{vehicle_id, sim_time, node_raw [N, 3], origin, prop_mats [P, 12], damage_revision, broken_beams [B, 2], hidden_props [H], damaged_switches [S, 2]}`.
+
+`camera`: `{sim_time, pos (x, y, z), quat (x, y, z, w), fov_deg, dof_enabled, focus_dist, fstop, aperture_blades, anamorphic}`.
 
 `paint_update`, `material_update`, `texture_update`: `vehicle_id` plus `paints`, `switches` or `textures`.
 
@@ -445,4 +495,4 @@ Handlers are called as `handler(session, data)` and keyed by message name: `sess
 
 - Mesh names lose their `.001` style suffix.
 - Degenerate triangles are dropped together with their corner data.
-- `merge_part_skins()` and `BngDecoder.deform_body()` deform a whole body from `node_raw` in one call, applying the [skinning](#skinning) formula. The output is in skin axes.
+- `merge_part_skins()`, `prepare_skin()` and `deform_skin()` deform a whole body from `node_raw` in one call using pure NumPy, applying the [skinning](#skinning) formula. The output is in skin axes.

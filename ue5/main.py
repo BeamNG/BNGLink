@@ -10,7 +10,7 @@ for p in (root_dir, pkg_dir):
         sys.path.insert(0, p)
 
 import bnglink
-from bnglink import settings
+import camera
 import textures
 import vehicle
 import bngusd.recorder as usd_recorder
@@ -25,6 +25,15 @@ live_preview = True
 
 def log_event(message):
     print(f'BNGLink Unreal: {message}')
+
+
+def endpoint_name():
+    try:
+        project_path = unreal.Paths.get_project_file_path()
+        name = os.path.splitext(os.path.basename(project_path))[0] if project_path else unreal.SystemLibrary.get_game_name()
+    except Exception:
+        name = ''
+    return f'UE5 - {name or "Untitled"}'
 
 
 def link():
@@ -62,6 +71,7 @@ def on_init(session, data):
 
 
 def on_session_reset(session, _data):
+    camera.reset_camera()
     vehicle.reset_vehicles(session.vehicle_states)
 
 
@@ -87,17 +97,26 @@ def on_material_update(session, data):
         vehicle.update_materials(state, data['switches'])
 
 
-def on_sync(session, syncs):
+def _preview_enabled():
     current = link()
-    if current and current['usd'].active and not live_preview:
+    return not (current and current['usd'].active and not live_preview)
+
+
+def on_sync(session, syncs):
+    if not _preview_enabled():
         return
     for sync in syncs:
         state = session.vehicle_states.get(sync['vehicle_id'])
         if state is None or state['lifecycle'] != 'ready':
             continue
         vehicle.apply_damage(state, sync)
-        vehicle.apply_body(state, sync, session.decoder)
+        vehicle.apply_body(state, sync)
         vehicle.apply_transforms(state, sync)
+
+
+def on_camera(session, data):
+    if _preview_enabled():
+        camera.apply_camera(data)
 
 
 def tick(_delta_time):
@@ -106,12 +125,11 @@ def tick(_delta_time):
         session.poll()
 
 
-def start(host=settings.HOST, port=settings.RECEIVER_PORT, beamng_addr=None):
+def start(host=None, port=None, beamng_addr=None):
     global session
+    host = host or bnglink.settings.receiver_bind_host()
     log_event('Starting BNGLink')
     stop()
-    if beamng_addr is None:
-        beamng_addr = settings.beamng_addr()
     session = bnglink.LinkSession(
         host, port, beamng_addr,
         {
@@ -122,9 +140,11 @@ def start(host=settings.HOST, port=settings.RECEIVER_PORT, beamng_addr=None):
             'texture_update': on_texture_update,
             'material_update': on_material_update,
             'sync': on_sync,
+            'camera': on_camera,
         },
         log_event,
         bnglink.RateStats(log_event) if DEBUG else None,
+        endpoint_name=endpoint_name,
     )
     usd = usd_recorder.UsdRecorder(log_event)
     usd.attach(session)
@@ -133,7 +153,7 @@ def start(host=settings.HOST, port=settings.RECEIVER_PORT, beamng_addr=None):
         'tick_handle': unreal.register_slate_post_tick_callback(tick),
         'usd': usd,
     }
-    log_event(f'BNGLink ready, listening on {host}:{port}')
+    log_event(f'BNGLink ready, listening on {host}:{session.comm.bound_port}')
 
 
 if __name__ == '__main__':

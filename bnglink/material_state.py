@@ -1,6 +1,14 @@
 import numpy as np
 
 
+def pack_section_keys(material_ids, switch_ids):
+    return (np.asarray(material_ids, dtype=np.int64) << 32) | (np.asarray(switch_ids, dtype=np.int64) + 1)
+
+
+def unpack_section_key(key):
+    return int(key >> 32), int(key & 0xFFFFFFFF) - 1
+
+
 def build_damage_variant_index(material_ids, switch_ids, materials):
     invisible = {
         int(material['id'])
@@ -25,22 +33,18 @@ class MaterialState:
         for switch in switches:
             switch_id = int(switch['id'])
             previous = self.resolve(switch_id)
-            damaged = switch.get('damaged')
-            if damaged is None:
-                material_id = switch.get('materialId')
-                self.normal[switch_id] = (
-                    None if material_id is None else int(material_id),
-                    float(switch.get('emissiveScale', 1.0)),
-                )
-            elif damaged:
-                self.damaged[switch_id] = int(switch['materialId'])
-            else:
-                self.damaged.pop(switch_id, None)
+            material_id = switch.get('materialId')
+            self.normal[switch_id] = (
+                None if material_id is None else int(material_id),
+                float(switch.get('emissiveScale', 1.0)),
+            )
             if self.resolve(switch_id) != previous:
                 changed.add(switch_id)
         return changed
 
     def replace_damage(self, switches):
+        if len(switches) == 0 and not self.damaged:
+            return set()
         damaged = {int(switch_id): int(material_id) for switch_id, material_id in switches}
         changed = {
             switch_id

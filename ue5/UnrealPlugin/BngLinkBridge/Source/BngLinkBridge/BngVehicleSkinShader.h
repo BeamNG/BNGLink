@@ -16,6 +16,7 @@ class FBngVehicleSkinCS : public FGlobalShader
 public:
     BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
         SHADER_PARAMETER(uint32, VertexCount)
+        SHADER_PARAMETER(uint32, NodeCount)
         SHADER_PARAMETER_SRV(StructuredBuffer<float3>, Nodes)
         SHADER_PARAMETER_SRV(StructuredBuffer<FBngSkinVertex>, SkinVertices)
         SHADER_PARAMETER_UAV(RWBuffer<float>, OutPositions)

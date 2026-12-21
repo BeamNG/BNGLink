@@ -4,21 +4,70 @@
 
 #include "BngVehicleMeshComponent.h"
 
+#include "Algo/BinarySearch.h"
 #include "BngVehicleMeshRender.h"
 #include "PackedNormal.h"
 
 namespace
 {
     constexpr double BoundsPadding = 100.0;
+    constexpr int32 MaxMeshVertices = 10000000;
+    constexpr int32 MaxMeshIndices = 30000000;
+    constexpr int32 MaxSkinNodes = 100000;
+
+    template <typename T>
+    bool CheckByteLength(int32 Count)
+    {
+        return Count > 0 && static_cast<int64>(Count) * static_cast<int64>(sizeof(T)) <= MAX_int32;
+    }
+
+    template <typename T>
+    TArrayView<const T> MakeCheckedView(int64 Address, int32 Count)
+    {
+        if (!Address || !CheckByteLength<T>(Count))
+        {
+            return {};
+        }
+        return TArrayView<const T>(reinterpret_cast<const T*>(Address), Count);
+    }
+
+    bool IndicesAreValid(TArrayView<const uint32> Indices, int32 VertexCount)
+    {
+        const uint32 MaxVertex = static_cast<uint32>(VertexCount);
+        for (uint32 Index : Indices)
+        {
+            if (Index >= MaxVertex)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool SkinVerticesAreValid(TArrayView<const FBngSkinVertex> SkinView, int32 NodeCount)
+    {
+        const uint32 MaxNode = static_cast<uint32>(NodeCount);
+        for (const FBngSkinVertex& Vertex : SkinView)
+        {
+            if (Vertex.Nodes[0] >= MaxNode || Vertex.Nodes[1] >= MaxNode || Vertex.Nodes[2] >= MaxNode
+                || (Vertex.Nodes[3] != 0xffffffffu && Vertex.Nodes[3] >= MaxNode))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     FBox PaddedBounds(const FVector3f* Positions, int32 Count)
     {
-        FBox Bounds(ForceInit);
+        double MaxRadiusSq = 0.0;
         for (int32 Index = 0; Index < Count; ++Index)
         {
-            Bounds += FVector(Positions[Index]);
+            const FVector Pos(Positions[Index]);
+            MaxRadiusSq = FMath::Max(MaxRadiusSq, Pos.SizeSquared());
         }
-        return Bounds.ExpandBy(BoundsPadding);
+        const double Extent = FMath::Sqrt(MaxRadiusSq) + BoundsPadding;
+        return FBox(FVector(-Extent), FVector(Extent));
     }
 
     void ExpandBoundsWithNodes(FBox& Bounds, const TArray<float>& Nodes)
@@ -55,10 +104,10 @@ namespace
     }
 
     template <typename T>
-    void CopyBytes(TArray<uint8>& Dest, const T* Source, int32 Count)
+    void CopyView(TArray<uint8>& Dest, TArrayView<const T> Source)
     {
-        Dest.SetNumUninitialized(Count * sizeof(T));
-        FMemory::Memcpy(Dest.GetData(), Source, Dest.Num());
+        Dest.SetNumUninitialized(Source.Num() * sizeof(T));
+        FMemory::Memcpy(Dest.GetData(), Source.GetData(), Dest.Num());
     }
 
     template <typename T>
@@ -67,25 +116,16 @@ namespace
         return TArray<T>(reinterpret_cast<const T*>(Source.GetData()), Source.Num() / sizeof(T));
     }
 
-    int32 UpperBound(const TArray<double>& Values, double Value)
+    bool TimesAreStrictlyIncreasing(TArrayView<const double> Times)
     {
-        int32 First = 0;
-        int32 Count = Values.Num();
-        while (Count > 0)
+        for (int32 Index = 1; Index < Times.Num(); ++Index)
         {
-            const int32 Step = Count / 2;
-            const int32 Index = First + Step;
-            if (Values[Index] <= Value)
+            if (Times[Index] <= Times[Index - 1])
             {
-                First = Index + 1;
-                Count -= Step + 1;
-            }
-            else
-            {
-                Count = Step;
+                return false;
             }
         }
-        return First;
+        return true;
     }
 
     void DeleteResourcesOnRenderThread(FBngVehicleMeshResources* Resources)
@@ -111,19 +151,25 @@ bool UBngVehicleMeshComponent::InitMesh(int32 VertexCount, int64 PositionsAddres
     int64 TangentsAddress, int64 UVsAddress, int32 IndexCount, int64 IndicesAddress,
     const TArray<FBngVehicleMeshSection>& Sections)
 {
-    if (VertexCount <= 0 || IndexCount <= 0 || !PositionsAddress || !NormalsAddress || !TangentsAddress
-        || !UVsAddress || !IndicesAddress || Sections.IsEmpty() || !SectionsAreValid(Sections, VertexCount, IndexCount))
+    if (VertexCount <= 0 || VertexCount > MaxMeshVertices || IndexCount <= 0 || IndexCount > MaxMeshIndices
+        || (IndexCount % 3) != 0 || Sections.IsEmpty() || !SectionsAreValid(Sections, VertexCount, IndexCount))
     {
         return false;
     }
 
-    const FVector3f* Positions = reinterpret_cast<const FVector3f*>(PositionsAddress);
-    const FVector3f* Normals = reinterpret_cast<const FVector3f*>(NormalsAddress);
-    const FVector4f* Tangents = reinterpret_cast<const FVector4f*>(TangentsAddress);
-    const FVector4f* UVs = reinterpret_cast<const FVector4f*>(UVsAddress);
+    const TArrayView<const FVector3f> Positions = MakeCheckedView<FVector3f>(PositionsAddress, VertexCount);
+    const TArrayView<const FVector3f> Normals = MakeCheckedView<FVector3f>(NormalsAddress, VertexCount);
+    const TArrayView<const FVector4f> Tangents = MakeCheckedView<FVector4f>(TangentsAddress, VertexCount);
+    const TArrayView<const FVector4f> UVs = MakeCheckedView<FVector4f>(UVsAddress, VertexCount);
+    const TArrayView<const uint32> Indices = MakeCheckedView<uint32>(IndicesAddress, IndexCount);
+    if (Positions.IsEmpty() || Normals.IsEmpty() || Tangents.IsEmpty() || UVs.IsEmpty() || Indices.IsEmpty()
+        || !IndicesAreValid(Indices, VertexCount))
+    {
+        return false;
+    }
 
-    TArray<uint32> TangentData;
-    TangentData.SetNumUninitialized(VertexCount * 2);
+    MeshTangents.SetNumUninitialized(VertexCount * 2 * sizeof(uint32));
+    uint32* TangentData = reinterpret_cast<uint32*>(MeshTangents.GetData());
     for (int32 Index = 0; Index < VertexCount; ++Index)
     {
         const float BinormalSign = Tangents[Index].W < 0.0f ? -1.0f : 1.0f;
@@ -131,78 +177,71 @@ bool UBngVehicleMeshComponent::InitMesh(int32 VertexCount, int64 PositionsAddres
         TangentData[Index * 2 + 1] = PackNormal(FVector4f(Normals[Index].X, Normals[Index].Y, Normals[Index].Z, BinormalSign));
     }
 
-    CopyBytes(MeshPositions, Positions, VertexCount);
-    CopyBytes(MeshTangents, TangentData.GetData(), TangentData.Num());
-    CopyBytes(MeshUVs, UVs, VertexCount);
-    MeshIndices = TArray<uint32>(reinterpret_cast<const uint32*>(IndicesAddress), IndexCount);
+    CopyView(MeshPositions, Positions);
+    CopyView(MeshUVs, UVs);
+    MeshIndices = TArray<uint32>(Indices.GetData(), Indices.Num());
     MeshSections = Sections;
     return CreateResources();
 }
 
 bool UBngVehicleMeshComponent::UpdateIndices(int32 IndexCount, int64 IndicesAddress)
 {
-    if (IndexCount != MeshIndices.Num() || !IndicesAddress)
+    if (!Resources.IsValid() || IndexCount != MeshIndices.Num())
     {
         return false;
     }
 
-    MeshIndices = TArray<uint32>(reinterpret_cast<const uint32*>(IndicesAddress), IndexCount);
+    const TArrayView<const uint32> Indices = MakeCheckedView<uint32>(IndicesAddress, IndexCount);
+    if (Indices.IsEmpty() || !IndicesAreValid(Indices, Resources->VertexCount))
+    {
+        return false;
+    }
+
+    FMemory::Memcpy(MeshIndices.GetData(), Indices.GetData(), Indices.Num() * sizeof(uint32));
     UpdateIndexBuffer();
     return true;
 }
 
 bool UBngVehicleMeshComponent::BindSkin(int32 NodeCount, int64 SkinVerticesAddress, int32 VertexCount)
 {
-    if (!Resources.IsValid() || NodeCount <= 0 || !SkinVerticesAddress || VertexCount != Resources->VertexCount)
+    if (!Resources.IsValid() || NodeCount <= 0 || NodeCount > MaxSkinNodes || VertexCount != Resources->VertexCount)
     {
         return false;
     }
 
-    const FBngSkinVertex* SkinData = reinterpret_cast<const FBngSkinVertex*>(SkinVerticesAddress);
-    CopyBytes(SkinVertices, SkinData, VertexCount);
+    const TArrayView<const FBngSkinVertex> SkinView = MakeCheckedView<FBngSkinVertex>(SkinVerticesAddress, VertexCount);
+    if (SkinView.IsEmpty() || !SkinVerticesAreValid(SkinView, NodeCount))
+    {
+        return false;
+    }
+
+    CopyView(SkinVertices, SkinView);
     SkinNodeCount = NodeCount;
     BindStoredSkin();
     return true;
 }
 
 bool UBngVehicleMeshComponent::SetTake(double Duration, int32 SampleCount, int32 NodeCount,
-    int64 TimesAddress, int64 NodesAddress, int64 RotationsAddress, int64 TranslationsAddress)
+    int64 TimesAddress, int64 NodesAddress)
 {
-    if (Duration < 0.0 || SampleCount <= 0 || NodeCount <= 0 || !TimesAddress || !NodesAddress
-        || !RotationsAddress || !TranslationsAddress)
+    if (Duration < 0.0 || SampleCount <= 0 || NodeCount <= 0
+        || static_cast<int64>(SampleCount) * NodeCount > MAX_int32 / 3)
     {
         return false;
     }
 
-    const int64 NodeSampleCount = static_cast<int64>(SampleCount) * NodeCount;
-    const int64 RotationValueCount = static_cast<int64>(SampleCount) * 4;
-    const int64 TranslationValueCount = static_cast<int64>(SampleCount) * 3;
-    if (NodeSampleCount > MAX_int32 / 3 || RotationValueCount > MAX_int32
-        || TranslationValueCount > MAX_int32)
+    const int32 NodeValueCount = SampleCount * NodeCount * 3;
+    const TArrayView<const double> Times = MakeCheckedView<double>(TimesAddress, SampleCount);
+    const TArrayView<const float> Nodes = MakeCheckedView<float>(NodesAddress, NodeValueCount);
+    if (Times.IsEmpty() || Nodes.IsEmpty() || !TimesAreStrictlyIncreasing(Times))
     {
         return false;
-    }
-    const int32 NodeValueCount = static_cast<int32>(NodeSampleCount * 3);
-
-    const double* Times = reinterpret_cast<const double*>(TimesAddress);
-    for (int32 Index = 1; Index < SampleCount; ++Index)
-    {
-        if (Times[Index] <= Times[Index - 1])
-        {
-            return false;
-        }
     }
 
     TakeDuration = FMath::Max(Duration, Times[SampleCount - 1]);
     TakeNodeCount = NodeCount;
-    TakeTimes = TArray<double>(Times, SampleCount);
-
-    TakeNodes.SetNumUninitialized(NodeValueCount);
-    FMemory::Memcpy(TakeNodes.GetData(), reinterpret_cast<const float*>(NodesAddress), TakeNodes.Num() * sizeof(float));
-    TakeRotations.SetNumUninitialized(static_cast<int32>(RotationValueCount));
-    FMemory::Memcpy(TakeRotations.GetData(), reinterpret_cast<const float*>(RotationsAddress), TakeRotations.Num() * sizeof(float));
-    TakeTranslations.SetNumUninitialized(static_cast<int32>(TranslationValueCount));
-    FMemory::Memcpy(TakeTranslations.GetData(), reinterpret_cast<const float*>(TranslationsAddress), TakeTranslations.Num() * sizeof(float));
+    TakeTimes = TArray<double>(Times.GetData(), Times.Num());
+    TakeNodes = TArray<float>(Nodes.GetData(), Nodes.Num());
     InterpolatedNodes.SetNumUninitialized(NodeCount);
 
     ExpandBoundsWithNodes(LocalBounds, TakeNodes);
@@ -216,25 +255,21 @@ bool UBngVehicleMeshComponent::SetTake(double Duration, int32 SampleCount, int32
 bool UBngVehicleMeshComponent::SetTakeIndices(int32 SampleCount, int32 IndexCount,
     int64 TimesAddress, int64 IndicesAddress)
 {
-    if (SampleCount <= 0 || IndexCount != MeshIndices.Num() || !TimesAddress || !IndicesAddress
+    if (SampleCount <= 0 || IndexCount != MeshIndices.Num()
         || static_cast<int64>(SampleCount) * IndexCount > MAX_int32)
     {
         return false;
     }
 
-    const double* Times = reinterpret_cast<const double*>(TimesAddress);
-    for (int32 Index = 1; Index < SampleCount; ++Index)
+    const TArrayView<const double> Times = MakeCheckedView<double>(TimesAddress, SampleCount);
+    const TArrayView<const uint32> Indices = MakeCheckedView<uint32>(IndicesAddress, SampleCount * IndexCount);
+    if (Times.IsEmpty() || Indices.IsEmpty() || !TimesAreStrictlyIncreasing(Times))
     {
-        if (Times[Index] <= Times[Index - 1])
-        {
-            return false;
-        }
+        return false;
     }
 
-    const uint32* Indices = reinterpret_cast<const uint32*>(IndicesAddress);
-    const int32 ValueCount = SampleCount * IndexCount;
-    TakeIndexTimes = TArray<double>(Times, SampleCount);
-    TakeIndices = TArray<uint32>(Indices, ValueCount);
+    TakeIndexTimes = TArray<double>(Times.GetData(), Times.Num());
+    TakeIndices = TArray<uint32>(Indices.GetData(), Indices.Num());
     TakeIndexSample = -1;
     SetTime(Time);
     return true;
@@ -245,7 +280,7 @@ void UBngVehicleMeshComponent::SetTime(double InTime)
     Time = FMath::Clamp(InTime, 0.0, TakeDuration);
     if (!TakeIndexTimes.IsEmpty())
     {
-        const int32 Sample = FMath::Clamp(UpperBound(TakeIndexTimes, Time) - 1, 0, TakeIndexTimes.Num() - 1);
+        const int32 Sample = FMath::Clamp(Algo::UpperBound(TakeIndexTimes, Time) - 1, 0, TakeIndexTimes.Num() - 1);
         if (Sample != TakeIndexSample)
         {
             TakeIndexSample = Sample;
@@ -262,16 +297,21 @@ void UBngVehicleMeshComponent::SetTime(double InTime)
         return;
     }
 
-    const int32 After = UpperBound(TakeTimes, Time);
-    const int32 First = FMath::Clamp(After - 1, 0, TakeTimes.Num() - 1);
+    const int32 First = FMath::Clamp(Algo::UpperBound(TakeTimes, Time) - 1, 0, TakeTimes.Num() - 1);
     const int32 Second = FMath::Min(First + 1, TakeTimes.Num() - 1);
     const double Interval = TakeTimes[Second] - TakeTimes[First];
     const float Alpha = Interval > 0.0
         ? FMath::Clamp(static_cast<float>((Time - TakeTimes[First]) / Interval), 0.0f, 1.0f)
         : 0.0f;
 
-    InterpolatedNodes.SetNumUninitialized(TakeNodeCount);
     const float* FirstNodes = TakeNodes.GetData() + First * TakeNodeCount * 3;
+    if (Alpha == 0.0f)
+    {
+        UpdateMesh(reinterpret_cast<int64>(FirstNodes), TakeNodeCount);
+        return;
+    }
+
+    InterpolatedNodes.SetNumUninitialized(TakeNodeCount);
     const float* SecondNodes = TakeNodes.GetData() + Second * TakeNodeCount * 3;
     for (int32 Index = 0; Index < TakeNodeCount; ++Index)
     {
@@ -281,46 +321,27 @@ void UBngVehicleMeshComponent::SetTime(double InTime)
             Alpha);
     }
 
-    const float* FirstRotation = TakeRotations.GetData() + First * 4;
-    const float* SecondRotation = TakeRotations.GetData() + Second * 4;
-    const FQuat Rotation = FQuat::Slerp(
-        FQuat(FirstRotation[0], FirstRotation[1], FirstRotation[2], FirstRotation[3]),
-        FQuat(SecondRotation[0], SecondRotation[1], SecondRotation[2], SecondRotation[3]),
-        Alpha).GetNormalized();
-
-    const float* FirstTranslation = TakeTranslations.GetData() + First * 3;
-    const float* SecondTranslation = TakeTranslations.GetData() + Second * 3;
-    const FVector Translation = FMath::Lerp(
-        FVector(FirstTranslation[0], FirstTranslation[1], FirstTranslation[2]),
-        FVector(SecondTranslation[0], SecondTranslation[1], SecondTranslation[2]),
-        Alpha);
-
-    UpdateMesh(Rotation, Translation, reinterpret_cast<int64>(InterpolatedNodes.GetData()), TakeNodeCount);
+    UpdateMesh(reinterpret_cast<int64>(InterpolatedNodes.GetData()), TakeNodeCount);
 }
 
-bool UBngVehicleMeshComponent::UpdateMesh(const FQuat& Rotation, const FVector& Translation, int64 NodesAddress, int32 NodeCount)
+bool UBngVehicleMeshComponent::UpdateMesh(int64 NodesAddress, int32 NodeCount)
 {
-    if (!Resources.IsValid())
+    if (!Resources.IsValid() || SkinNodeCount <= 0 || NodeCount != SkinNodeCount)
     {
         return false;
     }
 
-    if (NodesAddress)
+    const TArrayView<const FVector3f> Nodes = MakeCheckedView<FVector3f>(NodesAddress, NodeCount);
+    if (Nodes.IsEmpty())
     {
-        if (NodeCount <= 0)
-        {
-            return false;
-        }
-
-        const FVector3f* Nodes = reinterpret_cast<const FVector3f*>(NodesAddress);
-        ENQUEUE_RENDER_COMMAND(BngLinkUpdateVehicleMesh)(
-            [Resources = Resources, Copy = TArray<FVector3f>(Nodes, NodeCount)](FRHICommandListImmediate& RHICmdList)
-            {
-                Resources->Skin_RenderThread(RHICmdList, Copy);
-            });
+        return false;
     }
 
-    SetRelativeTransform(FTransform(Rotation, Translation));
+    ENQUEUE_RENDER_COMMAND(BngLinkUpdateVehicleMesh)(
+        [Resources = Resources, Copy = TArray<FVector3f>(Nodes.GetData(), Nodes.Num())](FRHICommandListImmediate& RHICmdList)
+        {
+            Resources->Skin_RenderThread(RHICmdList, Copy);
+        });
     return true;
 }
 
@@ -367,10 +388,9 @@ bool UBngVehicleMeshComponent::CreateResources()
         return false;
     }
 
-    TArray<FVector3f> Positions = TypedCopy<FVector3f>(MeshPositions);
-    TArray<uint32> Tangents = TypedCopy<uint32>(MeshTangents);
-    TArray<FVector4f> UVs = TypedCopy<FVector4f>(MeshUVs);
-    if (Tangents.Num() != Positions.Num() * 2 || UVs.Num() != Positions.Num())
+    const int32 VertexCount = MeshPositions.Num() / sizeof(FVector3f);
+    if (MeshTangents.Num() != VertexCount * 2 * static_cast<int32>(sizeof(uint32))
+        || MeshUVs.Num() != VertexCount * static_cast<int32>(sizeof(FVector4f)))
     {
         return false;
     }
@@ -378,12 +398,12 @@ bool UBngVehicleMeshComponent::CreateResources()
     Resources.Reset();
     const ERHIFeatureLevel::Type FeatureLevel = GetScene() ? GetScene()->GetFeatureLevel() : GMaxRHIFeatureLevel;
     Resources = MakeShareable(
-        new FBngVehicleMeshResources(FeatureLevel, MoveTemp(Positions), MoveTemp(Tangents),
-            MoveTemp(UVs), TArray<uint32>(MeshIndices), MeshSections),
+        new FBngVehicleMeshResources(FeatureLevel, VertexCount,
+            TArray<uint8>(MeshPositions), TArray<uint8>(MeshTangents), TArray<uint8>(MeshUVs),
+            TArray<uint32>(MeshIndices), MeshSections),
         [](FBngVehicleMeshResources* Value) { DeleteResourcesOnRenderThread(Value); });
 
-    LocalBounds = PaddedBounds(reinterpret_cast<const FVector3f*>(MeshPositions.GetData()),
-        MeshPositions.Num() / sizeof(FVector3f));
+    LocalBounds = PaddedBounds(reinterpret_cast<const FVector3f*>(MeshPositions.GetData()), VertexCount);
     ExpandBoundsWithNodes(LocalBounds, TakeNodes);
     BindStoredSkin();
     UpdateBounds();

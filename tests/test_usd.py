@@ -1,6 +1,7 @@
 import importlib.util
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,9 +10,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import bnglink
+
 HAS_PXR = importlib.util.find_spec('pxr') is not None
 if HAS_PXR:
-    from bngusd.layout import skin_to_world
     from bngusd.reader import IDENTITY_M12, Playhead, Take, version_at
     from bngusd.recorder import UsdRecorder
     from bngusd.writer import TakeWriter
@@ -25,9 +27,9 @@ class UsdTakeTests(unittest.TestCase):
         self.dir = Path(temp_dir.name)
         self.path = self.dir / 'take.usdz'
 
-    def write(self, frames, capture_fps=24, baked_mesh=False, init=None, updates=None):
+    def write(self, frames, capture_fps=24, init=None, updates=None):
         # frames: {frame: sync}; updates(segment) runs between the syncs
-        writer = TakeWriter(capture_fps, baked_mesh)
+        writer = TakeWriter(capture_fps)
         segment = writer.add_vehicle(init or self.init(), 1)
         for frame, sync in frames.items():
             writer.write_frame([sync], frame)
@@ -37,8 +39,6 @@ class UsdTakeTests(unittest.TestCase):
 
     def test_skinned_take_roundtrip_keeps_decoded_shapes(self):
         sync = self.sync()
-        # Like a single-datagram sync, decoded behind the 17-byte transport header
-        sync['node_raw'] = np.frombuffer(b'\0' + sync['node_raw'].tobytes(), dtype='<f4', offset=1).reshape(-1, 3)
         self.write({1: sync})
 
         take = Take(self.path)
@@ -48,6 +48,7 @@ class UsdTakeTests(unittest.TestCase):
         self.assertEqual(init['vehicle_id'], 42)
         self.assertEqual(len(init['parts']), 1)
         self.assertEqual(init['textures'][0]['data'], b'png')
+        np.testing.assert_allclose(init['init_nodes'], self.init()['init_nodes'])
         part, expected = init['parts'][0], self.part()
         for key in ('verts', 'faces', 'normals', 'uvs', 'tangents', 'ref_idx', 'pz_idx', 'pz_valid', 'coords_clipped'):
             np.testing.assert_allclose(part[key], expected[key], err_msg=key)
@@ -58,28 +59,6 @@ class UsdTakeTests(unittest.TestCase):
         self.assertEqual(decoded['broken_beams'].shape, (0, 2))
         self.assertEqual(decoded['hidden_props'].shape, (0,))
         self.assertEqual(decoded['damaged_switches'].shape, (0, 2))
-
-    def test_legacy_take_converts_node_space_directions(self):
-        from pxr import UsdGeom
-
-        init = self.init()
-        expected_normals = init['parts'][0]['normals']
-        expected_tangents = np.array([[0.0, 1.0, 0.0, -1.0]] * 3, dtype=np.float32)
-        init['parts'][0]['tangents'] = expected_tangents
-        writer = TakeWriter(24)
-        writer.add_vehicle(init, 1)
-        writer.write_frame([self.sync()], 1)
-
-        prim = writer.stage.GetPrimAtPath('/BeamNG/Vehicle_42/Body/body')
-        UsdGeom.Mesh(prim).GetNormalsAttr().Set(skin_to_world(skin_to_world(expected_normals)))
-        legacy_tangents = expected_tangents.copy()
-        legacy_tangents[:, :3] = skin_to_world(expected_tangents[:, :3])
-        UsdGeom.PrimvarsAPI(prim).GetPrimvar('bng:tangents').Set(legacy_tangents)
-        writer.save(self.path)
-
-        part = Take(self.path).segments[0].init['parts'][0]
-        np.testing.assert_allclose(part['normals'], expected_normals)
-        np.testing.assert_allclose(part['tangents'], expected_tangents)
 
     def test_texture_updates_are_recorded_as_versions(self):
         plate = {'index': 0, 'name': 'tiny.png', 'mime': 'image/png'}
@@ -129,6 +108,7 @@ class UsdTakeTests(unittest.TestCase):
 
     def test_damage_state_holds_until_changed(self):
         damaged = self.sync()
+        damaged['damage_revision'] = 1
         damaged['broken_beams'] = np.array([[0, 1]], dtype=np.uint32)
         damaged['hidden_props'] = np.array([1], dtype=np.uint32)
         damaged['damaged_switches'] = np.array([[3, 1]], dtype=np.uint32)
@@ -136,10 +116,13 @@ class UsdTakeTests(unittest.TestCase):
 
         take = Take(self.path)
         segment = take.segments[0]
-        self.assertEqual(segment.sync(1)['broken_beams'].shape, (0, 2))
-        self.assertEqual(segment.sync(2)['broken_beams'].tolist(), [[0, 1]])
-        self.assertEqual(segment.sync(3)['hidden_props'].tolist(), [1])
-        self.assertEqual(segment.sync(3)['damaged_switches'].tolist(), [[3, 1]])
+        s1, s2, s3 = segment.sync(1), segment.sync(2), segment.sync(3)
+        self.assertEqual(s1['broken_beams'].shape, (0, 2))
+        self.assertEqual(s2['broken_beams'].tolist(), [[0, 1]])
+        self.assertEqual(s3['hidden_props'].tolist(), [1])
+        self.assertEqual(s3['damaged_switches'].tolist(), [[3, 1]])
+        self.assertNotEqual(s1['damage_revision'], s2['damage_revision'])
+        self.assertEqual(s2['damage_revision'], s3['damage_revision'])
 
     def test_take_resamples_to_chosen_playback_fps(self):
         first = self.sync()
@@ -152,29 +135,6 @@ class UsdTakeTests(unittest.TestCase):
         self.assertEqual(take.frame_range, (1, 26))
         np.testing.assert_allclose(take.segments[0].sync(take.to_capture_frame(13))['node_raw'], first['node_raw'])
         np.testing.assert_allclose(take.segments[0].sync(take.to_capture_frame(26))['node_raw'], second['node_raw'])
-
-    def test_baked_take_samples_points_and_normals(self):
-        from pxr import Usd, UsdGeom
-
-        init = self.init()
-        init['parts'][0]['normals'] = np.array([[1.0, 0.0, 0.0]] * 3, dtype=np.float32)
-        rotated = self.sync()
-        # 90 deg about the node-space Z (up) axis
-        rotated['node_raw'] = np.array([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-        self.write({1: self.sync(), 2: rotated}, baked_mesh=True, init=init)
-
-        stage = Usd.Stage.Open(str(self.path))
-        mesh = UsdGeom.Mesh(stage.GetPrimAtPath('/BeamNG/Vehicle_42/Body/body'))
-        normals = mesh.GetNormalsAttr()
-        self.assertEqual(list(mesh.GetPointsAttr().GetTimeSamples()), [1, 2])
-        self.assertEqual(list(normals.GetTimeSamples()), [1, 2])
-        # Skin-axis (1, 0, 0) is node-space +X, which the yaw turns into +Y
-        np.testing.assert_allclose(normals.Get(2)[0], (0.0, 1.0, 0.0), atol=1e-4)
-        # Vertex 2 sits halfway along the X locator axis
-        np.testing.assert_allclose(mesh.GetPointsAttr().Get(1)[2], (0.5, 0.0, 0.0), atol=1e-4)
-        np.testing.assert_allclose(mesh.GetPointsAttr().Get(2)[2], (0.0, 0.5, 0.0), atol=1e-4)
-        with self.assertRaises(RuntimeError):
-            Take(self.path)
 
     def test_recorder_follows_session_messages(self):
         logs = []
@@ -190,10 +150,6 @@ class UsdTakeTests(unittest.TestCase):
         # Updates before recording seed the vehicle when it enters the take
         send('paint_update', {'vehicle_id': 42, 'paints': blue})
         send('material_update', {'vehicle_id': 42, 'switches': [{'id': 3, 'materialId': 0, 'emissiveScale': 1.0}]})
-        send('material_update', {'vehicle_id': 42, 'switches': [
-            {'id': 3, 'materialId': 1, 'emissiveScale': 0.0, 'damaged': True},
-            {'id': 3, 'emissiveScale': 0.0, 'damaged': False},
-        ]})
         rec.start(self.dir, capture_fps=100.0)
         send('sync', [self.sync(sim_time=10.0)])
         self.assertEqual(rec.frame, 1)
@@ -254,11 +210,71 @@ class UsdTakeTests(unittest.TestCase):
         self.assertEqual([segment.nodes.times[0] for segment in take.segments], [1, 51])
         self.assertEqual([segment.end_frame for segment in take.segments], [2, 52])
 
+    def test_reader_rejects_texture_path_traversal(self):
+        from pxr import Usd
+        from bngusd.reader import _validate_package_asset_path
+        stage = Usd.Stage.CreateNew(str(self.path.with_suffix('.usda')))
+        prim = stage.DefinePrim('/BeamNG/Vehicle_42')
+        for bad in ('../secret.png', '/etc/passwd', r'C:\Windows\win.ini', 'textures/../../evil.png'):
+            with self.assertRaises(ValueError):
+                _validate_package_asset_path(prim, SimpleNamespace(path=bad, resolvedPath=bad))
+
+    def test_threaded_recorder_fifo_and_nonblocking_stop(self):
+        logs = []
+        session = SimpleNamespace(handlers={})
+        rec = UsdRecorder(logs.append, threaded=True)
+        self.addCleanup(rec.close)
+        rec.attach(session)
+
+        def send(name, data):
+            session.handlers[name](session, data)
+
+        init_data = self.init()
+        send('init', init_data)
+        blue = [dict(init_data['paints'][0], baseColor=[0.0, 0.0, 1.0, 1.0])]
+        send('paint_update', {'vehicle_id': 42, 'paints': blue})
+        send('material_update', {'vehicle_id': 42, 'switches': [{'id': 3, 'materialId': 0, 'emissiveScale': 1.5}]})
+        send('texture_update', {
+            'vehicle_id': 42,
+            'textures': [{'index': 0, 'name': 'tiny.png', 'mime': 'image/png', 'data': b'updated-png'}],
+        })
+        # Original caller's init dict must remain unmutated by recorder's texture_update
+        self.assertEqual(b'png', init_data['textures'][0]['data'])
+
+        out_path = rec.start(self.path, capture_fps=100.0)
+        self.assertEqual(self.path, out_path)
+        self.assertTrue(rec.active)
+        send('sync', [self.sync(sim_time=10.0)])
+        send('sync', [self.sync(sim_time=10.5)])
+
+        returned = rec.stop(wait=False)
+        self.assertEqual(self.path, returned)
+        self.assertFalse(rec.active)
+        deadline = time.monotonic() + 5.0
+        while rec.saving and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertFalse(rec.saving)
+        rec.close()
+        self.assertIsNone(rec._thread)
+
+        take_no_hash = Take(self.path, hash_textures=False)
+        self.assertEqual(len(take_no_hash.segments), 1)
+        seg = take_no_hash.segments[0]
+        self.assertNotIn('content_hash', seg.init['textures'][0])
+        self.assertEqual(b'updated-png', seg.init['textures'][0]['data'])
+        self.assertEqual(blue, seg.paints(1))
+        self.assertEqual([{'id': 3, 'materialId': 0, 'emissiveScale': 1.5}], seg.switches(1))
+
+        take_hashed = Take(self.path, hash_textures=True)
+        self.assertIn('content_hash', take_hashed.segments[0].init['textures'][0])
+        bnglink.shutdown_workers()
+
     def init(self):
         return {
             'vehicle_id': 42,
             'geometry_key': 'geom:tiny',
             'node_ids': [11, 12, 13, 14],
+            'init_nodes': np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32),
             'parts': [self.part()],
             'props': [self.prop()],
             'materials': [{'id': 0, 'name': 'mat', 'transparent': False, 'zWrite': False,
@@ -275,6 +291,7 @@ class UsdTakeTests(unittest.TestCase):
             'node_raw': np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32),
             'origin': (1.0, 2.0, 3.0),
             'prop_mats': np.array([[1.0, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0, 6.0]], dtype=np.float32),
+            'damage_revision': 0,
             'broken_beams': np.empty((0, 2), dtype=np.uint32),
             'hidden_props': np.empty(0, dtype=np.uint32),
             'damaged_switches': np.empty((0, 2), dtype=np.uint32),
@@ -283,7 +300,6 @@ class UsdTakeTests(unittest.TestCase):
     def part(self):
         nodes = np.array([[0, 1, 2, 3], [0, 1, 2, -1], [0, 1, 2, 3]], dtype=np.int32)
         coords = np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.0], [0.5, 0.0, 0.0]], dtype=np.float32)
-        coords_clipped = np.clip(coords, 0.0, 1.0)
         return {
             'name': 'body',
             'verts': np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
@@ -294,13 +310,7 @@ class UsdTakeTests(unittest.TestCase):
             'uvs2': np.zeros((3, 2), dtype=np.float32),
             'material_ids': np.array([0], dtype=np.uint32),
             'switch_ids': np.array([-1], dtype=np.int32),
-            'ref_idx': nodes[:, 0],
-            'px_idx': nodes[:, 1],
-            'py_idx': nodes[:, 2],
-            'pz_idx': np.where(nodes[:, 3] >= 0, nodes[:, 3], nodes[:, 0]),
-            'pz_valid': nodes[:, 3] >= 0,
-            'coords_clipped': coords_clipped,
-            'coords_residual': coords - coords_clipped,
+            **bnglink.unpack_skin_fields(nodes, coords),
         }
 
     def prop(self):

@@ -2,7 +2,7 @@
 Run from Unreal's Python editor tab, results go to captures/ue5_bench.csv.
 
 Frame split (ms per frame):
-  apply            sync applied from Python: vehicle_frame + upload + props_xform
+  apply            sync applied from Python: upload + props_xform
   game/render/gpu  engine thread and GPU frame times (stat unit), one frame behind
 Uploads counts the vehicles per frame whose nodes were sent to the GPU.
 Each capture replays once un-timed first so first-draw shader and texture costs stay out of the measured pass.
@@ -30,7 +30,7 @@ from bnglink.transport import KIND_BULK, KIND_STREAM
 
 TEX_DIR = os.path.join(pkg_dir, 'bng_textures')
 SPLIT_CSV = capture.CAPTURE_DIR / 'ue5_bench.csv'
-TIMER_KEYS = ('vehicle_frame', 'upload', 'props_xform', 'apply')
+TIMER_KEYS = ('upload', 'props_xform', 'apply')
 THREAD_KEYS = ('game', 'render', 'gpu')
 COUNT_KEYS = ('uploads',)
 STAT_KEYS = TIMER_KEYS + THREAD_KEYS + COUNT_KEYS
@@ -85,17 +85,15 @@ class UnrealReplayBench:
         log_event(f'replaying {path.name}')
 
     def apply_syncs(self, syncs, stats=None):
-        start = time.perf_counter()
+        start = time.perf_counter() if stats is not None else 0.0
         for sync in syncs:
             state = self.vehicle_states[sync['vehicle_id']]
             vehicle.apply_damage(state, sync)
-            vehicle.apply_body(state, sync, self.decoder, stats)
-            lap = time.perf_counter()
+            vehicle.apply_body(state, sync, stats)
+            lap = time.perf_counter() if stats is not None else 0.0
             vehicle.apply_transforms(state, sync)
-            if stats is not None:
-                stats['props_xform'] += time.perf_counter() - lap
-        if stats is not None:
-            stats['apply'] += time.perf_counter() - start
+            bnglink.lap(stats, 'props_xform', lap)
+        bnglink.lap(stats, 'apply', start)
 
     def finish_capture(self, path):
         stats = self.stats

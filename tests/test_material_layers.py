@@ -29,8 +29,13 @@ def _load_ue_materials():
     unreal.MaterialEditingLibrary = _AnyAttr()
     unreal.MaterialProperty = _AnyAttr()
     unreal.MaterialShadingModel = _AnyAttr()
+    unreal.TextureCompressionSettings = _AnyAttr()
     unreal.LinearColor = lambda r, g, b, a: (r, g, b, a)
     sys.modules['unreal'] = unreal
+    # materials imports the sibling ue5 module for asset naming, mirroring the flat UE import layout
+    spec = importlib.util.spec_from_file_location('textures', ROOT / 'ue5' / 'textures.py')
+    sys.modules['textures'] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sys.modules['textures'])
     spec = importlib.util.spec_from_file_location(
         'bnglink_ue_materials', ROOT / 'ue5' / 'materials.py')
     module = importlib.util.module_from_spec(spec)
@@ -71,13 +76,17 @@ class BlenderGraph:
 
 
 class UeGraph:
+    def __init__(self):
+        self.tex_uses = {}
+
     def const(self, value):
         return ('const', value)
 
     def rgb(self, rgb=(1.0, 1.0, 1.0)):
         return ('rgb', rgb)
 
-    def sample(self, index, sampler, uv=None):
+    def sample(self, index, sampler, name, use_uv1=False, uv=None):
+        self.tex_uses[name] = index
         return ('sample', index, sampler, uv)
 
     def detail_uv(self, layer, use_uv1):
@@ -151,7 +160,7 @@ class MaterialLayerTests(unittest.TestCase):
             'emissiveTexture': 1,
             'emissiveFactor': (1.0, 1.0, 1.0),
             'emissiveIntensity': 100,
-        })
+        }, 'Layer0')
 
         self.assertEqual((
             'mul',
@@ -167,4 +176,35 @@ class MaterialLayerTests(unittest.TestCase):
 
         self.assertIsNone(layers[1]['coverage'])
         self.assertEqual(layers[0]['opacity'], result['opacity'])
+
+    def test_texture_uses_lists_every_sampled_parameter(self):
+        module = _load_ue_materials()
+        material_def = {
+            'layers': [
+                {'baseColorTexture': 0, 'normalTexture': 1, 'detailNormalTexture': 2, 'roughnessTexture': 3,
+                 'metallicTexture': 5},
+                {'opacityTexture': 4},
+            ],
+            'paint': {'mode': 'palette', 'substrateLayer': 0, 'paletteTexture': 7, 'colorMapTexture': 8},
+        }
+        self.assertEqual(module.texture_uses(material_def), {
+            'BNGTex_Layer0_baseColorTexture': 0,
+            'BNGTex_Layer0_roughnessTexture': 3,
+            'BNGTex_Layer0_metallicTexture': 5,
+            'BNGTex_Layer0_normalTexture': 1,
+            'BNGTex_Layer0_detailNormalTexture': 2,
+            'BNGTex_Layer1_opacityTexture': 4,
+            'BNGTex_Paint_paletteTexture': 7,
+            'BNGTex_Paint_colorMapTexture': 8,
+        })
+
+    def test_graph_sample_names_match_texture_uses(self):
+        module = _load_ue_materials()
+        material_def = {'layers': [
+            {'baseColorTexture': 0, 'detailRoughnessTexture': 1, 'overlayTexture': 2, 'specularTexture': 3},
+            {'emissiveTexture': 4, 'normalTexture': 5},
+        ]}
+        graph = UeGraph()
+        module.layer_values(graph, material_def)
+        self.assertEqual(graph.tex_uses, module.texture_uses(material_def))
 

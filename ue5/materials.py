@@ -1,8 +1,9 @@
 import hashlib
 import json
-import re
 
 import unreal
+
+from textures import asset_name
 
 EMISSIVE_NITS_SCALE = 1.0 / 1000.0
 EMISSIVE_SCALE_PARAMETER = 'BNGLinkEmissiveScale'
@@ -11,6 +12,16 @@ COLOR = unreal.MaterialSamplerType.SAMPLERTYPE_COLOR
 MASK = unreal.MaterialSamplerType.SAMPLERTYPE_MASKS
 NORMAL = unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL
 PAINT_SCALAR_DEFAULTS = {'metallic': 0.0, 'roughness': 0.5, 'clearcoat': 0.0, 'clearcoatRoughness': 1.0}
+# Bumping this changes every generated asset name, invalidating persisted materials and forcing one rebuild
+MATERIAL_SCHEME_VERSION = 4
+# Paint fields exposed as parameters in palette mode, with the paint flag that enables each
+PAINT_FIELDS = (
+    ('baseColor', 'paletteBaseColor'),
+    ('metallic', 'paletteMetallic'),
+    ('roughness', 'paletteRoughness'),
+    ('clearcoat', 'paletteClearCoat'),
+    ('clearcoatRoughness', 'paletteClearCoatRoughness'),
+)
 BLEND_MODES = {
     'Add': unreal.BlendMode.BLEND_ADDITIVE,
     'AddAlpha': unreal.BlendMode.BLEND_ADDITIVE,
@@ -19,10 +30,20 @@ BLEND_MODES = {
     'PreMulAlpha': unreal.BlendMode.BLEND_ALPHA_COMPOSITE,
 }
 FLAT_NORMAL = (0.0, 0.0, 1.0)
+# UE 5.8 refuses to compile a material whose TextureSampleParameter2D has a NULL default,
+# so live masters default each parameter to a saved placeholder that dynamic instances always override
+SAMPLER_DUMMY_ROLES = {COLOR: 'color', MASK: 'mask', NORMAL: 'normal'}
 
 mel = unreal.MaterialEditingLibrary
 MP = unreal.MaterialProperty
 _material_cache = {}
+_materials_dir_ready = False
+_dummy_textures = {}
+
+
+def set_dummy_textures(dummies):
+    global _dummy_textures
+    _dummy_textures = dummies
 
 
 def paint_parameter_name(slot, field):
@@ -30,12 +51,47 @@ def paint_parameter_name(slot, field):
     return f'Paint{slot}{suffix}'
 
 
+def texture_parameter_name(scope, field):
+    return f'BNGTex_{scope}_{field}'
+
+
+def texture_uses(material_def):
+    # Maps every texture parameter the built graph exposes to its texture list index.
+    # The live path binds these on the instance so the saved master never references a vehicle texture
+    scopes = [(f'Layer{index}', layer) for index, layer in enumerate(material_def['layers'])]
+    paint_def = material_def.get('paint')
+    if paint_def and paint_def.get('mode') == 'palette':
+        scopes.append(('Paint', paint_def))
+    return {
+        texture_parameter_name(scope, field): value
+        for scope, source in scopes
+        for field, value in source.items()
+        if field.endswith('Texture') and type(value) is int
+    }
+
+
+def paint_param_specs(material_def):
+    # The paint parameters a built material exposes, in graph creation order.
+    # _build_material verifies the graph agrees with this, so cached assets need no graph to recover them
+    paint_def = material_def.get('paint')
+    if not paint_def:
+        return []
+    if paint_def['mode'] != 'palette':
+        return [{'slot': 0, 'field': 'baseColor', 'name': paint_parameter_name(0, 'baseColor')}]
+    return [
+        {'slot': slot, 'field': field, 'name': paint_parameter_name(slot, field)}
+        for field, flag in PAINT_FIELDS if paint_def.get(flag, True) for slot in range(3)
+    ]
+
+
 class Graph:
     # Values plugged into expression inputs are expressions, (expression, output name) tuples or numbers
-    def __init__(self, material, textures):
+    def __init__(self, material, textures, bake_textures=False):
         self.material = material
         self.textures = textures
+        self.bake_textures = bake_textures
         self.paint_params = []
+        self.tex_uses = {}
         self.uvs = [self.node('TextureCoordinate', coordinate_index=index) for index in (0, 1)]
 
     def node(self, name, **props):
@@ -84,8 +140,17 @@ class Graph:
         rgb = list(value) + [1.0] * (3 - len(value))
         return self.node('Constant3Vector', constant=unreal.LinearColor(rgb[0], rgb[1], rgb[2], 1.0))
 
-    def sample(self, index, sampler, use_uv1=False, uv=None):
-        expr = self.node('TextureSample', texture=self.textures[index], sampler_type=sampler)
+    def sample(self, index, sampler, name, use_uv1=False, uv=None):
+        # TextureSampleParameter2D keeps the graph identical whether the texture is baked (take path)
+        # or bound later on a dynamic instance (live path)
+        # Sampler type stays fixed per node
+        expr = self.node(
+            'TextureSampleParameter2D',
+            texture=(self.textures[index] if self.bake_textures
+                     else _dummy_textures[SAMPLER_DUMMY_ROLES[sampler]]),
+            sampler_type=sampler,
+            parameter_name=name)
+        self.tex_uses[name] = index
         mel.connect_material_expressions(uv or self.uvs[1 if use_uv1 else 0], '', expr, 'UVs')
         return expr
 
@@ -121,68 +186,68 @@ class Graph:
             self.connect(roughness, MP.MP_CUSTOM_DATA1)
 
 
-def _uv_key(texture_key):
-    return f'{texture_key[:-len("Texture")]}UseUV1'
+def _sample(g, source, scope, field, sampler, detail=False, uv_field=None):
+    # Samples source[field] as parameter BNGTex_<scope>_<field>
+    # Detail textures tile by the layer's detail scale
+    use_uv1 = source.get(uv_field or f'{field[:-len("Texture")]}UseUV1')
+    uv = g.detail_uv(source, use_uv1) if detail else None
+    return g.sample(source[field], sampler, texture_parameter_name(scope, field), use_uv1, uv)
 
 
-def _layer_scalar(g, layer, texture_key, factor_key, default, detail_key=None, strength_key=None, opacity_detail=False):
-    index = layer.get(texture_key)
-    value = g.const(1.0) if index is None else (g.sample(index, MASK, layer.get(_uv_key(texture_key))), 'R')
-    detail_index = layer.get(detail_key) if detail_key else None
-    if detail_index is not None:
-        detail = (g.sample(detail_index, MASK, uv=g.detail_uv(layer, layer.get(_uv_key(detail_key)))), 'R')
+def _layer_scalar(g, layer, scope, texture_key, factor_key, default, detail_key=None, strength_key=None, opacity_detail=False):
+    value = g.const(1.0) if layer.get(texture_key) is None else (_sample(g, layer, scope, texture_key, MASK), 'R')
+    if detail_key and layer.get(detail_key) is not None:
+        detail = (_sample(g, layer, scope, detail_key, MASK, detail=True), 'R')
         blended = g.blend_detail(1.0 if opacity_detail else value, detail, layer.get(strength_key, 1.0))
         value = g.mul(value, blended) if opacity_detail else blended
     return g.mul(value, layer.get(factor_key, default))
 
 
-def _layer_color(g, layer):
-    index = layer.get('baseColorTexture')
-    value = g.rgb() if index is None else (g.sample(index, COLOR, layer.get('baseColorUseUV1')), '')
+def _layer_color(g, layer, scope):
+    value = g.rgb() if layer.get('baseColorTexture') is None else (
+        _sample(g, layer, scope, 'baseColorTexture', COLOR), '')
     if layer.get('detailBaseColorTexture') is not None:
-        detail = g.sample(layer['detailBaseColorTexture'], COLOR,
-                          uv=g.detail_uv(layer, layer.get('detailBaseColorUseUV1')))
+        detail = _sample(g, layer, scope, 'detailBaseColorTexture', COLOR, detail=True)
         value = g.blend_detail(value, (detail, ''), layer.get('detailBaseColorStrength', 1.0))
     value = g.mul(value, g.rgb(layer.get('baseColorFactor', (1.0, 1.0, 1.0))))
     if layer.get('overlayTexture') is not None:
-        overlay = g.sample(layer['overlayTexture'], COLOR, layer.get('overlayUseUV1'))
+        overlay = _sample(g, layer, scope, 'overlayTexture', COLOR)
         value = g.lerp(value, (overlay, ''), (overlay, 'A'))
     return value
 
 
-def _layer_specular(g, layer):
+def _layer_specular(g, layer, scope):
     factor = layer.get('specularFactor')
     factor = sum(factor[:3]) / len(factor[:3]) if factor else 1.0
-    index = layer.get('specularTexture')
-    result = g.const(factor) if index is None else g.mul((g.sample(index, COLOR, layer.get('specularUseUV1')), 'R'), factor)
+    result = g.const(factor) if layer.get('specularTexture') is None else g.mul(
+        (_sample(g, layer, scope, 'specularTexture', COLOR), 'R'), factor)
     if layer.get('reflectivityTexture') is not None:
-        reflectivity = (g.sample(layer['reflectivityTexture'], MASK, layer.get('reflectivityUseUV1')), 'A')
+        reflectivity = (_sample(g, layer, scope, 'reflectivityTexture', MASK), 'A')
         result = g.op('Max', A=result, B=g.mul(reflectivity, layer.get('reflectivityFactor', 1.0)))
     return result
 
 
-def _layer_emissive(g, layer):
+def _layer_emissive(g, layer, scope):
     result = g.rgb(layer.get('emissiveFactor', (0.0, 0.0, 0.0)))
     if layer.get('emissiveTexture') is not None:
-        result = g.mul((g.sample(layer['emissiveTexture'], COLOR, layer.get('emissiveUseUV1')), ''), result)
+        result = g.mul((_sample(g, layer, scope, 'emissiveTexture', COLOR), ''), result)
     intensity = layer.get('emissiveIntensity')
     if intensity is not None and intensity >= 0:
         result = g.mul(result, intensity * EMISSIVE_NITS_SCALE)
     return result
 
 
-def _layer_normal(g, layer):
-    index = layer.get('normalTexture')
-    if index is None:
+def _layer_normal(g, layer, scope):
+    if layer.get('normalTexture') is None:
         normal = g.rgb(FLAT_NORMAL)
     else:
-        normal = (g.sample(index, NORMAL, layer.get('normalUseUV1')), '')
+        normal = (_sample(g, layer, scope, 'normalTexture', NORMAL), '')
         strength = layer.get('normalStrength', 1.0)
         if strength != 1.0:
             normal = g.lerp(g.rgb(FLAT_NORMAL), normal, strength)
     if layer.get('detailNormalTexture') is None:
         return normal
-    detail = g.sample(layer['detailNormalTexture'], NORMAL, uv=g.detail_uv(layer, layer.get('detailNormalUseUV1')))
+    detail = _sample(g, layer, scope, 'detailNormalTexture', NORMAL, detail=True)
     detail = g.mul(g.sub((detail, ''), g.rgb(FLAT_NORMAL)), layer.get('detailNormalStrength', 1.0))
     return g.op('Normalize', VectorInput=g.add(normal, detail))
 
@@ -195,22 +260,23 @@ def _blend_layer(g, result, layer, keys):
 def layer_values(g, material_def):
     # Every layer is blended over the ones below it by its opacity. Unblended layers are returned too
     layers = []
-    for layer in material_def['layers']:
+    for layer_index, layer in enumerate(material_def['layers']):
+        scope = f'Layer{layer_index}'
         values = {
-            'base': _layer_color(g, layer),
-            'metallic': _layer_scalar(g, layer, 'metallicTexture', 'metallicFactor', 0.0,
+            'base': _layer_color(g, layer, scope),
+            'metallic': _layer_scalar(g, layer, scope, 'metallicTexture', 'metallicFactor', 0.0,
                                       'detailMetallicTexture', 'detailMetallicStrength'),
-            'roughness': _layer_scalar(g, layer, 'roughnessTexture', 'roughnessFactor', 1.0,
+            'roughness': _layer_scalar(g, layer, scope, 'roughnessTexture', 'roughnessFactor', 1.0,
                                        'detailRoughnessTexture', 'detailRoughnessStrength'),
-            'ao': _layer_scalar(g, layer, 'aoTexture', 'aoFactor', 1.0, 'detailAoTexture', 'detailAoStrength'),
-            'opacity': _layer_scalar(g, layer, 'opacityTexture', 'opacityFactor', 1.0,
+            'ao': _layer_scalar(g, layer, scope, 'aoTexture', 'aoFactor', 1.0, 'detailAoTexture', 'detailAoStrength'),
+            'opacity': _layer_scalar(g, layer, scope, 'opacityTexture', 'opacityFactor', 1.0,
                                      'detailOpacityTexture', 'detailOpacityStrength', True),
-            'emissive': _layer_emissive(g, layer),
-            'clearcoat': _layer_scalar(g, layer, 'clearCoatTexture', 'clearCoatFactor', 0.0),
-            'clearcoat_roughness': _layer_scalar(g, layer, 'clearCoatRoughnessTexture', 'clearCoatRoughnessFactor', 1.0),
-            'specular': _layer_specular(g, layer),
+            'emissive': _layer_emissive(g, layer, scope),
+            'clearcoat': _layer_scalar(g, layer, scope, 'clearCoatTexture', 'clearCoatFactor', 0.0),
+            'clearcoat_roughness': _layer_scalar(g, layer, scope, 'clearCoatRoughnessTexture', 'clearCoatRoughnessFactor', 1.0),
+            'specular': _layer_specular(g, layer, scope),
             'anisotropy': g.const(layer.get('anisotropy', 0.0)),
-            'normal': _layer_normal(g, layer),
+            'normal': _layer_normal(g, layer, scope),
         }
         adds_coverage = layer.get('opacityTexture') is not None or layer.get('detailOpacityTexture') is not None
         values['coverage'] = values['opacity'] if adds_coverage else None
@@ -229,10 +295,10 @@ def layer_values(g, material_def):
     return result, layers
 
 
-def _substrate_channel(g, material_def, name, default):
-    index = material_def.get(f'{name}Texture')
-    value = None if index is None else (g.sample(index, MASK, material_def.get(f'{name}UseUV1')), 'R')
-    factor = material_def.get(f'{name}Factor')
+def _substrate_channel(g, substrate, scope, name, default):
+    field = f'{name}Texture'
+    value = None if substrate.get(field) is None else (_sample(g, substrate, scope, field, MASK), 'R')
+    factor = substrate.get(f'{name}Factor')
     if factor is not None:
         value = g.mul(1.0 if value is None else value, factor)
     return g.const(default) if value is None else value
@@ -245,15 +311,15 @@ def _palette_weights(g, palette):
     return [g.mul(g.op('Divide', A=channel, B=total), alpha) for channel in (red, green, blue)] + [g.sub(1.0, alpha)]
 
 
-def _blend_paint_scalar(g, weights, paints, field, enabled, base_value=1.0):
-    if not enabled:
+def _blend_paint_scalar(g, weights, paints, field, fields, base_value=1.0):
+    if field not in fields:
         return g.const(base_value)
     terms = [g.mul(weight, g.paint_param(paint, slot, field)) for slot, (weight, paint) in enumerate(zip(weights[:3], paints))]
     return g.sum(terms + [g.mul(weights[3], base_value)])
 
 
-def _blend_paint_color(g, weights, paints, enabled):
-    if not enabled:
+def _blend_paint_color(g, weights, paints, fields):
+    if 'baseColor' not in fields:
         return g.rgb()
     terms = [g.mul(g.paint_param(paint, slot, 'baseColor'), weight) for slot, (weight, paint) in enumerate(zip(weights[:3], paints))]
     return g.sum(terms + [g.mul(g.rgb(), weights[3])])
@@ -270,38 +336,40 @@ def _final_base_color(g, base, ao, opacity, material_def):
     return base
 
 
-def _palette_paint(g, material_def, paint_def, paints, layers, ao, opacity):
-    base_color_factor = material_def.get('baseColorFactor')
-    if material_def.get('baseColorTexture') is None:
+def _palette_paint(g, material_def, paint_def, paints, layers, ao, opacity, fields):
+    substrate_idx = paint_def.get('substrateLayer', 0)
+    substrate = material_def['layers'][substrate_idx]
+    substrate_scope = f'Layer{substrate_idx}'
+    base_color_factor = substrate.get('baseColorFactor')
+    if substrate.get('baseColorTexture') is None:
         substrate_base = g.rgb(base_color_factor if base_color_factor is not None else (1.0, 1.0, 1.0))
     else:
-        substrate_base = (g.sample(material_def['baseColorTexture'], COLOR, material_def.get('baseColorUseUV1')), '')
+        substrate_base = (_sample(g, substrate, substrate_scope, 'baseColorTexture', COLOR), '')
         if base_color_factor is not None:
             substrate_base = g.mul(substrate_base, g.rgb(base_color_factor))
-    substrate_metallic = _substrate_channel(g, material_def, 'metallic', 0.0)
-    substrate_roughness = _substrate_channel(g, material_def, 'roughness', 0.5)
+    substrate_metallic = _substrate_channel(g, substrate, substrate_scope, 'metallic', 0.0)
+    substrate_roughness = _substrate_channel(g, substrate, substrate_scope, 'roughness', 0.5)
 
-    weights = _palette_weights(g, g.sample(paint_def['paletteTexture'], MASK, paint_def.get('paletteUseUV1')))
+    weights = _palette_weights(g, _sample(g, paint_def, 'Paint', 'paletteTexture', MASK))
     slots = [paints[index] if index < len(paints) else {} for index in range(3)]
-    color = _blend_paint_color(g, weights, slots, paint_def.get('paletteBaseColor', True))
+    color = _blend_paint_color(g, weights, slots, fields)
     if paint_def.get('colorMapTexture') is not None:
-        color = g.mul((g.sample(paint_def['colorMapTexture'], COLOR, paint_def.get('diffuseUseUV1')), ''), color)
+        color = g.mul((_sample(g, paint_def, 'Paint', 'colorMapTexture', COLOR, uv_field='diffuseUseUV1'), ''), color)
     if paint_def.get('baseColorFactor') is not None:
         color = g.mul(color, g.rgb(paint_def['baseColorFactor']))
-    metallic = _blend_paint_scalar(g, weights, slots, 'metallic', paint_def.get('paletteMetallic', True))
-    roughness = _blend_paint_scalar(g, weights, slots, 'roughness', paint_def.get('paletteRoughness', True))
-    clearcoat = _blend_paint_scalar(g, weights, slots, 'clearcoat', paint_def.get('paletteClearCoat', True), 0.0)
-    clearcoat_roughness = _blend_paint_scalar(g, weights, slots, 'clearcoatRoughness',
-                                              paint_def.get('paletteClearCoatRoughness', True))
+    metallic = _blend_paint_scalar(g, weights, slots, 'metallic', fields)
+    roughness = _blend_paint_scalar(g, weights, slots, 'roughness', fields)
+    clearcoat = _blend_paint_scalar(g, weights, slots, 'clearcoat', fields, 0.0)
+    clearcoat_roughness = _blend_paint_scalar(g, weights, slots, 'clearcoatRoughness', fields)
     metallic = g.scale(metallic, paint_def.get('paintMetallicFactor'))
     roughness = g.scale(roughness, paint_def.get('paintRoughnessFactor'))
     clearcoat = g.scale(clearcoat, paint_def.get('clearCoatFactor'))
     if paint_def.get('clearCoatTexture') is not None:
-        clearcoat = g.mul(clearcoat, (g.sample(paint_def['clearCoatTexture'], MASK, paint_def.get('clearCoatUseUV1')), 'R'))
+        clearcoat = g.mul(clearcoat, (_sample(g, paint_def, 'Paint', 'clearCoatTexture', MASK), 'R'))
     clearcoat_roughness = g.scale(clearcoat_roughness, paint_def.get('clearCoatRoughnessFactor'))
 
-    index = paint_def.get('opacityTexture')
-    mask = g.const(1.0) if index is None else (g.sample(index, MASK, paint_def.get('opacityUseUV1')), 'R')
+    mask = g.const(1.0) if paint_def.get('opacityTexture') is None else (
+        _sample(g, paint_def, 'Paint', 'opacityTexture', MASK), 'R')
     mask = g.scale(mask, paint_def.get('opacityFactor'))
 
     palette_on_top = paint_def.get('paletteOnTop', True)
@@ -338,35 +406,34 @@ def _set_material_properties(material, material_def):
         material.set_editor_property('shading_model', unreal.MaterialShadingModel.MSM_CLEAR_COAT)
 
 
-def _texture_indices(material_def):
-    sources = (material_def, *material_def.get('layers', []), material_def.get('paint') or {})
-    return sorted({
-        index
-        for source in sources
-        for key, index in source.items()
-        if key.endswith('Texture') and isinstance(index, int)
-    })
-
-
-def _build_material(material_def, paints, texture_assets, variant_key=''):
-    key_hash = hashlib.sha1((material_def['cache_key'] + '\0' + variant_key).encode('utf-8')).hexdigest()[:12]
-    asset_name = re.sub(r'[^A-Za-z0-9_]+', '_', material_def['name']).strip('_') or 'Material'
-    name = f'M_{material_def["id"]}_{asset_name}_{key_hash}'
-    unreal.EditorAssetLibrary.make_directory(MATERIALS_PATH)
+def _build_material(material_def, paints, texture_assets, uses, variant_key, stats):
+    global _materials_dir_ready
+    key_hash = hashlib.sha1(
+        f'{material_def["cache_key"]}\0{variant_key}\0{MATERIAL_SCHEME_VERSION}'.encode('utf-8')).hexdigest()[:12]
+    name = f'M_{material_def["id"]}_{asset_name(material_def["name"], "Material")}_{key_hash}'
     asset_path = f'{MATERIALS_PATH}/{name}'
+    specs = paint_param_specs(material_def)
     if unreal.EditorAssetLibrary.does_asset_exist(asset_path):
+        # The scheme-versioned name pins the whole graph recipe, so an existing asset is already current
         material = unreal.load_asset(asset_path)
-    else:
-        material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
-            name, MATERIALS_PATH, unreal.Material, unreal.MaterialFactoryNew())
+        if material is not None:
+            stats['mat_on_disk'] += 1
+            return material, specs
+    if not _materials_dir_ready:
+        # The directory survives the editor session, so create it at most once per process
+        unreal.EditorAssetLibrary.make_directory(MATERIALS_PATH)
+        _materials_dir_ready = True
+    material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+        name, MATERIALS_PATH, unreal.Material, unreal.MaterialFactoryNew())
+    stats['mat_new'] += 1
     _set_material_properties(material, material_def)
-    mel.delete_all_material_expressions(material)
 
-    g = Graph(material, texture_assets)
+    g = Graph(material, texture_assets, bake_textures=bool(variant_key))
     result, layers = layer_values(g, material_def)
     paint_def = material_def.get('paint')
     if paint_def and paint_def['mode'] == 'palette':
-        _palette_paint(g, material_def, paint_def, paints, layers, result['ao'], result['opacity'])
+        _palette_paint(g, material_def, paint_def, paints, layers, result['ao'], result['opacity'],
+                       {spec['field'] for spec in specs})
     else:
         base = _final_base_color(g, result['base'], result['ao'], result['opacity'], material_def)
         if paint_def:
@@ -390,9 +457,13 @@ def _build_material(material_def, paints, texture_assets, variant_key=''):
         g.connect(result['opacity'], MP.MP_OPACITY)
 
     mel.layout_material_expressions(material)
+    if g.paint_params != specs:
+        raise RuntimeError(f'Paint parameters of {name} diverge from paint_param_specs')
+    if g.tex_uses != uses:
+        raise RuntimeError(f'Texture parameters of {name} diverge from texture_uses')
     mel.recompile_material(material)
     unreal.EditorAssetLibrary.save_asset(asset_path, only_if_is_dirty=False)
-    return material, g.paint_params
+    return material, specs
 
 
 def apply_paints(material, paint_params, paints):
@@ -405,30 +476,34 @@ def apply_paints(material, paint_params, paints):
                 material.set_scalar_parameter_value(param['name'], float(value))
 
 
-def create_dynamic_instance(parent):
+def create_instance(parent, uses, texture_assets, paint_params, paints):
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
-    return unreal.MaterialLibrary.create_dynamic_material_instance(world, parent)
+    instance = unreal.MaterialLibrary.create_dynamic_material_instance(world, parent)
+    for name, index in uses.items():
+        instance.set_texture_parameter_value(name, texture_assets[index])
+    apply_paints(instance, paint_params, paints)
+    return instance
 
 
-def create_material(material_def, paints, texture_assets, persistent=False):
-    # Returns the applied material, its paint parameters and the shared parent material
+def create_material(material_def, paints, texture_assets, stats, persistent=False):
+    # Returns the applied material, its paint parameters, the shared parent material and the texture
+    # parameter map bound on every live instance of it.
+    # Persistent masters bake both, leaving nothing to bind
+    uses = texture_uses(material_def)
     variant_key = ''
     if persistent:
         variant_key = json.dumps({
             'paints': paints if material_def.get('paint') else None,
-            'textures': [
-                texture_assets[index].get_path_name()
-                for index in _texture_indices(material_def)
-            ],
+            'textures': [texture_assets[index].get_path_name() for index in sorted(set(uses.values()))],
         }, sort_keys=True, separators=(',', ':'))
     cache_key = (material_def['cache_key'], variant_key)
     cached = _material_cache.get(cache_key)
     if cached is None:
         cached = _material_cache[cache_key] = _build_material(
-            material_def, paints, texture_assets, variant_key)
+            material_def, paints, texture_assets, uses, variant_key, stats)
+    else:
+        stats['mat_cached'] += 1
     parent, paint_params = cached
     if persistent:
-        return parent, paint_params, parent
-    instance = create_dynamic_instance(parent)
-    apply_paints(instance, paint_params, paints)
-    return instance, paint_params, parent
+        return parent, [], parent, {}
+    return create_instance(parent, uses, texture_assets, paint_params, paints), paint_params, parent, uses

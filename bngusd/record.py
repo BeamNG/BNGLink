@@ -25,9 +25,9 @@ def on_init(session, init):
     log(f'vehicle {init["vehicle_id"]} ready')
 
 
-def on_sync(recorder, out_dir, capture_fps, baked_mesh, session, syncs):
+def on_sync(recorder, out_dir, capture_fps, _session, _syncs):
     if not recorder.active:
-        recorder.start(out_dir, capture_fps, baked_mesh)
+        recorder.start(out_dir, capture_fps)
 
 
 def main():
@@ -35,17 +35,31 @@ def main():
     parser.add_argument('--out', default='.', help='Output directory or .usdz file')
     parser.add_argument('--capture-fps', type=float, default=1000.0,
                         help='Time base the take is sampled on; playback fps is chosen at import')
-    parser.add_argument('--baked-mesh', action='store_true', help='Store baked mesh vertices per frame')
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument('--advanced', action='store_true', help='Use manual BeamNG and receiver IP/port settings')
+    mode_group.add_argument('--discovery', action='store_true', help='Use discovery mode and remember it as the default')
+    parser.add_argument('--beamng-host', default=settings.HOST, help='BeamNG IP in advanced mode')
+    parser.add_argument('--beamng-port', type=int, default=settings.BEAMNG_PORT, help='BeamNG port in advanced mode')
+    parser.add_argument('--receiver-host', default=settings.HOST, help='Receiver bind IP in advanced mode')
+    parser.add_argument('--receiver-port', type=int, default=settings.RECEIVER_PORT, help='Receiver port in advanced mode')
+    parser.add_argument('--allow-lan', action='store_true', help='Bind on 0.0.0.0 instead of 127.0.0.1 in discovery mode')
     args = parser.parse_args()
+    if args.advanced or args.discovery:
+        settings.set_pref('python', 'advanced', args.advanced)
+    advanced = bool(settings.get_pref('python', 'advanced', False))
     recorder = UsdRecorder(log)
-    sync_handler = functools.partial(
-        on_sync, recorder, args.out, args.capture_fps, args.baked_mesh)
+    sync_handler = functools.partial(on_sync, recorder, args.out, args.capture_fps)
 
+    if advanced:
+        host, port, beamng_addr = args.receiver_host, args.receiver_port, (args.beamng_host, args.beamng_port)
+    else:
+        host, port, beamng_addr = settings.receiver_bind_host(True if args.allow_lan else None), None, None
     session = bnglink.LinkSession(
-        settings.HOST, settings.RECEIVER_PORT, settings.beamng_addr(),
-        {'init': on_init, 'sync': sync_handler}, log)
+        host, port, beamng_addr,
+        {'init': on_init, 'sync': sync_handler}, log,
+        endpoint_name='Python - record')
     recorder.attach(session)
-    log(f'listening on {settings.HOST}:{settings.RECEIVER_PORT}')
+    log(f'listening on {host}:{session.comm.bound_port}')
     try:
         while True:
             session.poll()

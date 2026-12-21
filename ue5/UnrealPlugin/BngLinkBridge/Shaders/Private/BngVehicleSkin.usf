@@ -8,6 +8,7 @@ struct FBngSkinVertex
     float3 Normal;
     float3 Tangent;
     float BinormalSign;
+    float3 Pad;
 };
 
 StructuredBuffer<float3> Nodes;
@@ -15,6 +16,7 @@ StructuredBuffer<FBngSkinVertex> SkinVertices;
 RWBuffer<float> OutPositions;
 RWBuffer<uint> OutTangents;
 uint VertexCount;
+uint NodeCount;
 
 float3 SafeNormalize(float3 V)
 {
@@ -31,15 +33,16 @@ uint PackSnorm8(float4 V)
 void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
     uint Index = DispatchThreadId.x;
-    if (Index >= VertexCount)
+    if (Index >= VertexCount || NodeCount == 0u)
     {
         return;
     }
 
+    uint MaxNode = NodeCount - 1u;
     FBngSkinVertex Skin = SkinVertices[Index];
-    float3 R = Nodes[Skin.Nodes.x];
-    float3 A = Nodes[Skin.Nodes.y] - R;
-    float3 B = Nodes[Skin.Nodes.z] - R;
+    float3 R = Nodes[min(Skin.Nodes.x, MaxNode)];
+    float3 A = Nodes[min(Skin.Nodes.y, MaxNode)] - R;
+    float3 B = Nodes[min(Skin.Nodes.z, MaxNode)] - R;
     float3 N = SafeNormalize(cross(B, A));
     float3 C;
     if (Skin.Nodes.w == 0xffffffffu)
@@ -48,7 +51,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
     }
     else
     {
-        C = Nodes[Skin.Nodes.w] - R;
+        C = Nodes[min(Skin.Nodes.w, MaxNode)] - R;
     }
 
     float Fx = Skin.Coords.x + Skin.Residual.x / (length(A) + 1e-6);

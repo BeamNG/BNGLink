@@ -4,13 +4,13 @@ local M = {}
 
 local logTag = 'BNGLink'
 
-local BOOLEAN_MATERIAL_CHECK_INTERVAL = 0.05
 local LOW_BEAM_EMISSIVE_SCALE = 0.25
 local HIGH_BEAM_EMISSIVE_SCALE = 2
 local MATERIAL_CAPTURE_NAME = 'BNGLink_MaterialCapture'
 
 local FFIHelpers
 local InitGeometry
+local UDPComm
 
 local function primitiveMaterialIds(mesh)
   local ids = {}
@@ -176,10 +176,7 @@ end
 
 local function setMaterialValue(sync, key, value)
   if type(value) == 'boolean' then
-    if not sync.booleanKeys[key] then
-      sync.booleanKeys[key] = true
-      sync.booleanSnapshotCommand = nil
-    end
+    sync.booleanKeys[key] = true
     value = value and 1 or 0
   end
   if sync.lastValues[key] == value then
@@ -218,25 +215,6 @@ local function requestElectricsValue(veh, state, sync, electricsKey)
     'electricsValue',
     electricsKey
   )
-end
-
--- Boolean electrics are snapshotted in the vehicle VM instead of read from the vehicleBridge cache
--- The vehicle calls back into the orchestrator, which forwards to onValues
-local function getBooleanSnapshotCommand(vehicleId, sync)
-  if sync.booleanSnapshotCommand then
-    return sync.booleanSnapshotCommand
-  end
-  local keys = {}
-  for key in pairs(sync.booleanKeys) do
-    keys[#keys + 1] = key
-  end
-  table.sort(keys)
-  sync.booleanSnapshotCommand =
-    'local keys=' .. serialize(keys)
-    .. ';local values={};for _,key in ipairs(keys) do values[key]=electrics.values[key] end;'
-    .. "obj:queueGameEngineLua('extensions.BNGLink_BNGLink.materialValuesCallback("
-    .. tostring(vehicleId) .. ",'..serialize(values)..')')"
-  return sync.booleanSnapshotCommand
 end
 
 -- Compiles the trigger expressions against a local copy of the electrics values and subscribes to every electrics key they read.
@@ -302,11 +280,9 @@ local function setup(vehicleId, veh, state, materialIdByName)
     lastValues = {},
     lastSent = {},
     states = {},
-    damaged = {},
     needsBeamMode = needsBeamMode,
     booleanKeys = {},
     pendingInitialCount = #syncKeys,
-    booleanCheckAccum = 0,
     dirty = true,
     generation = (state.materialSyncGeneration or 0) + 1,
   }
@@ -333,23 +309,29 @@ local function onValues(state, values)
   end
 end
 
-local function evaluate(vehicleId, state, dt)
+local function evaluate(vehicleId, state)
   local sync = state.materialSync
   if not sync then
     return
   end
 
-  if next(sync.booleanKeys) then
-    sync.booleanCheckAccum = sync.booleanCheckAccum + dt
-    if sync.booleanCheckAccum >= BOOLEAN_MATERIAL_CHECK_INTERVAL then
-      sync.booleanCheckAccum = 0
-      scenetree.findObjectById(vehicleId):queueLuaCommand(getBooleanSnapshotCommand(vehicleId, sync))
+  if next(sync.booleanKeys) and not sync.booleanWatchRegistered then
+    local keys = {}
+    for key in pairs(sync.booleanKeys) do
+      keys[#keys + 1] = string.format('%q', key)
     end
+    table.sort(keys)
+    scenetree.findObjectById(vehicleId):queueLuaCommand(
+      'if extensions.BNGLink and extensions.BNGLink.watchElectrics then '
+      .. 'extensions.BNGLink.watchElectrics({' .. table.concat(keys, ',') .. '}) end'
+    )
+    sync.booleanWatchRegistered = true
   end
 
+  local getCached = extensions.core_vehicleBridge.getCachedVehicleData
   for _, key in ipairs(sync.keys) do
     if not sync.booleanKeys[key] then
-      local value = extensions.core_vehicleBridge.getCachedVehicleData(vehicleId, key)
+      local value = getCached(vehicleId, key)
       if value ~= nil then
         setMaterialValue(sync, key, value)
       end
@@ -415,9 +397,6 @@ local function evaluate(vehicleId, state, dt)
       end
     end
   end
-  for switchId, switchState in pairs(sync.damaged) do
-    states[switchId] = switchState
-  end
 
   if sync.restoreGameMaterials then
     local veh = scenetree.findObjectById(vehicleId)
@@ -442,7 +421,6 @@ local function evaluate(vehicleId, state, dt)
         id = switchId,
         materialId = switchState.materialId,
         emissiveScale = switchState.emissiveScale,
-        damaged = switchState.damaged,
       }
     end
   end
@@ -451,48 +429,11 @@ local function evaluate(vehicleId, state, dt)
   end
 end
 
-local function applyDamage(state, switches)
-  local sync = state.materialSync
-  if not sync then
-    return
-  end
-  local damaged = {}
-  local updates = {}
-  for _, switch in ipairs(switches) do
-    local previous = sync.damaged[switch.id]
-    local switchState = {
-      id = switch.id,
-      materialId = switch.materialId,
-      emissiveScale = 0,
-      active = true,
-      damaged = true,
-    }
-    damaged[switch.id] = switchState
-    if not previous or previous.materialId ~= switch.materialId then
-      updates[#updates + 1] = switchState
-    end
-  end
-  for switchId in pairs(sync.damaged) do
-    if not damaged[switchId] then
-      updates[#updates + 1] = {
-        id = switchId,
-        emissiveScale = 0,
-        damaged = false,
-      }
-    end
-  end
-  sync.damaged = damaged
-  if #updates > 0 then
-    sync.dirty = true
-    sync.pending = updates
-  end
-end
-
 local function flushPending(vehicleStates)
   for vehicleId, state in pairs(vehicleStates) do
     local sync = state.materialSync
     if state.contentReady and sync and sync.pending then
-      extensions.BNGLink_UDPComm.sendUpdate('', {type = 'material_update', vehicleId = vehicleId, switches = sync.pending})
+      UDPComm.sendUpdate('', {type = 'material_update', vehicleId = vehicleId, switches = sync.pending})
       for _, update in ipairs(sync.pending) do
         sync.lastSent[update.id] = update
       end
@@ -504,6 +445,7 @@ end
 local function onExtensionLoaded()
   FFIHelpers = extensions.BNGLink_FFIHelpers
   InitGeometry = extensions.BNGLink_InitGeometry
+  UDPComm = extensions.BNGLink_UDPComm
 end
 
 M.onExtensionLoaded = onExtensionLoaded
@@ -512,7 +454,6 @@ M.clearCapture = clearCapture
 M.setup = setup
 M.onValues = onValues
 M.evaluate = evaluate
-M.applyDamage = applyDamage
 M.flushPending = flushPending
 
 return M

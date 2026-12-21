@@ -14,12 +14,6 @@
 
 namespace
 {
-    template <typename T>
-    TArray<uint8> ToBytes(const TArray<T>& Values)
-    {
-        return TArray<uint8>(reinterpret_cast<const uint8*>(Values.GetData()), Values.Num() * sizeof(T));
-    }
-
     FBufferRHIRef CreateBuffer(FRHICommandListBase& RHICmdList, const TCHAR* Name, uint32 Size, uint32 Stride,
         EBufferUsageFlags Usage, ERHIAccess InitialState)
     {
@@ -92,6 +86,7 @@ void FBngVertexBuffer::InitRHI(FRHICommandListBase& RHICmdList)
 {
     VertexBufferRHI = CreateBuffer(RHICmdList, Name, Size, Stride, Usage, ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask);
     UploadBuffer(RHICmdList, VertexBufferRHI, InitialData.GetData(), Size);
+    InitialData.Empty();
 
     if (SrvFormat != PF_Unknown)
     {
@@ -117,9 +112,10 @@ FString FBngVertexBuffer::GetFriendlyName() const
     return Name;
 }
 
-FBngVehicleMeshResources::FBngVehicleMeshResources(ERHIFeatureLevel::Type FeatureLevel, TArray<FVector3f>&& Positions,
-    TArray<uint32>&& Tangents, TArray<FVector4f>&& UVs, TArray<uint32>&& Indices, const TArray<FBngVehicleMeshSection>& InSections)
-    : VertexCount(Positions.Num())
+FBngVehicleMeshResources::FBngVehicleMeshResources(ERHIFeatureLevel::Type FeatureLevel, int32 InVertexCount,
+    TArray<uint8>&& PositionBytes, TArray<uint8>&& TangentBytes, TArray<uint8>&& UVBytes,
+    TArray<uint32>&& Indices, const TArray<FBngVehicleMeshSection>& InSections)
+    : VertexCount(InVertexCount)
     , Sections(InSections)
     , PositionBuffer(TEXT("BngVehiclePositions"), BUF_VertexBuffer | BUF_ShaderResource | BUF_UnorderedAccess, PF_R32_FLOAT, PF_R32_FLOAT)
     , TangentBuffer(TEXT("BngVehicleTangents"), BUF_VertexBuffer | BUF_ShaderResource | BUF_UnorderedAccess, PF_R8G8B8A8_SNORM, PF_R32_UINT)
@@ -127,9 +123,9 @@ FBngVehicleMeshResources::FBngVehicleMeshResources(ERHIFeatureLevel::Type Featur
     , VertexFactory(FeatureLevel, "FBngVehicleMeshResources")
     , FeatureLevel(FeatureLevel)
 {
-    PositionBuffer.SetData(ToBytes(Positions), sizeof(FVector3f));
-    TangentBuffer.SetData(ToBytes(Tangents), sizeof(uint32));
-    TexCoordBuffer.SetData(ToBytes(UVs), sizeof(FVector4f));
+    PositionBuffer.SetData(MoveTemp(PositionBytes), sizeof(FVector3f));
+    TangentBuffer.SetData(MoveTemp(TangentBytes), sizeof(uint32));
+    TexCoordBuffer.SetData(MoveTemp(UVBytes), sizeof(FVector4f));
     IndexBuffer.Indices = MoveTemp(Indices);
     IndexBuffer.UsageFlags = EBufferUsageFlags::Dynamic;
     ColorBuffer.InitFromSingleColor(FColor::White, VertexCount);
@@ -189,7 +185,7 @@ void FBngVehicleMeshResources::BindSkin_RenderThread(FRHICommandListImmediate& R
 
     const uint32 NodeSize = NodeCount * sizeof(FVector3f);
     NodeBuffer = CreateBuffer(RHICmdList, TEXT("BngVehicleNodes"), NodeSize, sizeof(FVector3f),
-        BUF_StructuredBuffer | BUF_ShaderResource, ERHIAccess::SRVMask);
+        BUF_StructuredBuffer | BUF_ShaderResource | BUF_Dynamic, ERHIAccess::SRVMask);
     NodeSRV = CreateStructuredSRV(RHICmdList, NodeBuffer, sizeof(FVector3f), NodeCount);
 }
 
@@ -203,24 +199,31 @@ void FBngVehicleMeshResources::Skin_RenderThread(FRHICommandListImmediate& RHICm
     const uint32 NodeSize = Nodes.Num() * sizeof(FVector3f);
     UploadBuffer(RHICmdList, NodeBuffer, Nodes.GetData(), NodeSize);
 
-    RHICmdList.Transition(FRHITransitionInfo(PositionBuffer.VertexBufferRHI,
-        ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, ERHIAccess::UAVCompute));
-    RHICmdList.Transition(FRHITransitionInfo(TangentBuffer.VertexBufferRHI,
-        ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, ERHIAccess::UAVCompute));
+    const FRHITransitionInfo ToCompute[] = {
+        FRHITransitionInfo(PositionBuffer.VertexBufferRHI,
+            ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, ERHIAccess::UAVCompute),
+        FRHITransitionInfo(TangentBuffer.VertexBufferRHI,
+            ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, ERHIAccess::UAVCompute),
+    };
+    RHICmdList.Transition(ToCompute);
 
     auto ComputeShader = GetGlobalShaderMap(FeatureLevel)->GetShader<FBngVehicleSkinCS>();
     FBngVehicleSkinCS::FParameters Parameters;
     Parameters.VertexCount = VertexCount;
+    Parameters.NodeCount = SkinNodeCount;
     Parameters.Nodes = NodeSRV;
     Parameters.SkinVertices = SkinSRV;
     Parameters.OutPositions = PositionBuffer.UAV;
     Parameters.OutTangents = TangentBuffer.UAV;
     FComputeShaderUtils::Dispatch(RHICmdList, ComputeShader, Parameters, FIntVector(FMath::DivideAndRoundUp(VertexCount, 64), 1, 1));
 
-    RHICmdList.Transition(FRHITransitionInfo(PositionBuffer.VertexBufferRHI,
-        ERHIAccess::UAVCompute, ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask));
-    RHICmdList.Transition(FRHITransitionInfo(TangentBuffer.VertexBufferRHI,
-        ERHIAccess::UAVCompute, ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask));
+    const FRHITransitionInfo ToRead[] = {
+        FRHITransitionInfo(PositionBuffer.VertexBufferRHI,
+            ERHIAccess::UAVCompute, ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask),
+        FRHITransitionInfo(TangentBuffer.VertexBufferRHI,
+            ERHIAccess::UAVCompute, ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask),
+    };
+    RHICmdList.Transition(ToRead);
 }
 
 void FBngVehicleMeshResources::UpdateIndices_RenderThread(
@@ -258,17 +261,22 @@ SIZE_T FBngVehicleMeshSceneProxy::GetTypeHash() const
 void FBngVehicleMeshSceneProxy::GetDynamicMeshElements(const TArray<const FSceneView*>& Views,
     const FSceneViewFamily& ViewFamily, uint32 VisibilityMap, FMeshElementCollector& Collector) const
 {
+    if (VisibilityMap == 0)
+    {
+        return;
+    }
+
+    FDynamicPrimitiveUniformBuffer& DynamicPrimitiveUniformBuffer = Collector.AllocateOneFrameResource<FDynamicPrimitiveUniformBuffer>();
+    FPrimitiveUniformShaderParametersBuilder Builder;
+    BuildUniformShaderParameters(Builder);
+    DynamicPrimitiveUniformBuffer.Set(Collector.GetRHICommandList(), Builder);
+
     for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ++ViewIndex)
     {
         if (!(VisibilityMap & (1 << ViewIndex)))
         {
             continue;
         }
-
-        FDynamicPrimitiveUniformBuffer& DynamicPrimitiveUniformBuffer = Collector.AllocateOneFrameResource<FDynamicPrimitiveUniformBuffer>();
-        FPrimitiveUniformShaderParametersBuilder Builder;
-        BuildUniformShaderParameters(Builder);
-        DynamicPrimitiveUniformBuffer.Set(Collector.GetRHICommandList(), Builder);
 
         for (int32 SectionIndex = 0; SectionIndex < Resources->Sections.Num(); ++SectionIndex)
         {

@@ -20,9 +20,10 @@ struct FBngSkinVertex
     FVector3f Normal;
     FVector3f Tangent;
     float BinormalSign = 1.0f;
+    float Pad[3] = {0.0f, 0.0f, 0.0f};
 };
 
-static_assert(sizeof(FBngSkinVertex) == 68, "FBngSkinVertex must match the Python and shader layout");
+static_assert(sizeof(FBngSkinVertex) == 80, "FBngSkinVertex must match the Python and shader layout");
 
 class FBngVertexBuffer final : public FVertexBuffer
 {
@@ -51,9 +52,9 @@ private:
 class FBngVehicleMeshResources
 {
 public:
-    FBngVehicleMeshResources(ERHIFeatureLevel::Type FeatureLevel, TArray<FVector3f>&& Positions,
-        TArray<uint32>&& Tangents, TArray<FVector4f>&& UVs, TArray<uint32>&& Indices,
-        const TArray<FBngVehicleMeshSection>& InSections);
+    FBngVehicleMeshResources(ERHIFeatureLevel::Type FeatureLevel, int32 InVertexCount,
+        TArray<uint8>&& PositionBytes, TArray<uint8>&& TangentBytes, TArray<uint8>&& UVBytes,
+        TArray<uint32>&& Indices, const TArray<FBngVehicleMeshSection>& InSections);
     ~FBngVehicleMeshResources();
 
     void BindSkin_RenderThread(FRHICommandListImmediate& RHICmdList, TArray<FBngSkinVertex>&& SkinVertices, int32 NodeCount);

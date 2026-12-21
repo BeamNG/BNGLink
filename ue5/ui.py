@@ -1,6 +1,5 @@
 import os
 import sys
-import time
 import traceback
 from pathlib import Path
 
@@ -32,6 +31,21 @@ STATUS_FONT = unreal.SlateFontInfo(font_object=FONT, size=10.0)
 PANEL_COLOR = unreal.LinearColor(0.06, 0.06, 0.06, 0.65)
 PRIMARY_COLOR = unreal.LinearColor(0.12, 0.32, 0.52, 1.0)
 LABEL_WIDTH = 60.0
+
+
+def _is_checked(value):
+    return value == unreal.CheckBoxState.CHECKED or value is True
+
+
+def _checkbox(blueprint, name, parent, label, checked):
+    _add(
+        blueprint, unreal.EditorUtilityCheckBox, name, parent,
+        slot_center=True,
+        checked_state=unreal.CheckBoxState.CHECKED if checked else unreal.CheckBoxState.UNCHECKED)
+    _text(
+        blueprint, f'{name}Label', parent, label,
+        baseline=True, slot_padding=(4.0, 0.0, 0.0, 0.0),
+        slot_fill=True, slot_center=True)
 
 
 def _add(
@@ -148,6 +162,10 @@ def _build_blueprint():
     _text(blueprint, 'Status', 'StatusPanel', '●  Disconnected', STATUS_FONT)
 
     connection = _panel(blueprint, 'Connection', 'Connection')
+    _add(
+        blueprint, unreal.HorizontalBox, 'AdvancedRow', connection,
+        slot_padding=(0.0, 3.0, 0.0, 0.0))
+    _checkbox(blueprint, 'Advanced', 'AdvancedRow', 'Advanced', settings.get_pref('ue5', 'advanced', False))
     _address_row(blueprint, 'BeamNG', connection, settings.BEAMNG_PORT)
     _address_row(blueprint, 'Receiver', connection, settings.RECEIVER_PORT)
     _button(
@@ -166,13 +184,7 @@ def _build_blueprint():
     _add(
         blueprint, unreal.HorizontalBox, 'OptionsRow', record,
         slot_padding=(0.0, 6.0, 0.0, 0.0))
-    _add(
-        blueprint, unreal.EditorUtilityCheckBox, 'LivePreview', 'OptionsRow',
-        slot_center=True, checked_state=unreal.CheckBoxState.CHECKED)
-    _text(
-        blueprint, 'LivePreviewLabel', 'OptionsRow', 'Live preview',
-        baseline=True, slot_padding=(4.0, 0.0, 0.0, 0.0),
-        slot_fill=True, slot_center=True)
+    _checkbox(blueprint, 'LivePreview', 'OptionsRow', 'Live preview', True)
     _text(
         blueprint, 'FramerateLabel', 'OptionsRow', 'Playback FPS',
         baseline=True, slot_center=True)
@@ -222,14 +234,16 @@ class BNGLinkUI:
     def __init__(self, widget):
         self.widget = widget
         self.error = None
-        self.last_refresh = 0.0
+        self._refresh_accum = 0.0
+        self._last_state = None
+        self.advanced = bool(settings.get_pref('ue5', 'advanced', False))
         self.controls = {
             name: widget.find_child_widget_by_name(name)
             for name in (
                 'Status', 'BeamNGHost', 'BeamNGPort', 'ReceiverHost', 'ReceiverPort',
                 'ToggleReceiver', 'ToggleReceiverText', 'ToggleRecording',
                 'ToggleRecordingText', 'LivePreview', 'RecordPath', 'LoadRecord',
-                'Framerate', 'ClearTextures',
+                'Framerate', 'ClearTextures', 'Advanced',
             )
         }
         for name, callback in (
@@ -241,6 +255,8 @@ class BNGLinkUI:
             self.controls[name].on_clicked.add_callable(callback)
         self.controls['LivePreview'].on_check_state_changed.add_callable(
             self.set_live_preview)
+        self.controls['Advanced'].on_check_state_changed.add_callable(
+            self.set_advanced)
         self.tick_handle = unreal.register_slate_post_tick_callback(self.tick)
         self.refresh()
 
@@ -249,28 +265,35 @@ class BNGLinkUI:
             unreal.unregister_slate_post_tick_callback(self.tick_handle)
             self.tick_handle = None
 
-    def tick(self, _delta_time):
+    def tick(self, delta_time):
+        self._refresh_accum += delta_time
+        if self._refresh_accum < 0.2:
+            return
+        self._refresh_accum = 0.0
         if not unreal.SystemLibrary.is_valid(self.widget):
             self.close()
             return
-        now = time.monotonic()
-        if now - self.last_refresh >= 0.2:
-            self.refresh()
-            self.last_refresh = now
+        self.refresh()
 
     @_ui_action
     def toggle_receiver(self):
         if receiver.link() is not None:
             receiver.stop()
             return
-        receiver.start(
-            str(self.controls['ReceiverHost'].get_text()).strip(),
-            int(self.controls['ReceiverPort'].get_value()),
-            (
-                str(self.controls['BeamNGHost'].get_text()).strip(),
-                int(self.controls['BeamNGPort'].get_value()),
-            ),
-        )
+        if self.advanced:
+            receiver.start(
+                str(self.controls['ReceiverHost'].get_text()).strip(),
+                int(self.controls['ReceiverPort'].get_value()),
+                (
+                    str(self.controls['BeamNGHost'].get_text()).strip(),
+                    int(self.controls['BeamNGPort'].get_value()),
+                ),
+            )
+        else:
+            receiver.start()
+
+    def _record_path(self):
+        return os.path.expandvars(os.path.expanduser(str(self.controls['RecordPath'].get_text())))
 
     @_ui_action
     def toggle_recording(self):
@@ -280,19 +303,21 @@ class BNGLinkUI:
         if link['usd'].active:
             link['usd'].stop()
         else:
-            link['usd'].start(os.path.expandvars(os.path.expanduser(
-                str(self.controls['RecordPath'].get_text()))))
+            link['usd'].start(self._record_path())
 
     def set_live_preview(self, checked):
-        receiver.live_preview = bool(checked)
+        receiver.live_preview = _is_checked(checked)
+
+    def set_advanced(self, checked):
+        self.advanced = _is_checked(checked)
+        settings.set_pref('ue5', 'advanced', self.advanced)
+        self.refresh()
 
     @_ui_action
     def load_record(self):
         if take_import is None:
             raise RuntimeError('Loading records needs usd-core (pxr)')
-        default_path = os.path.expandvars(os.path.expanduser(
-            str(self.controls['RecordPath'].get_text())))
-        path = _select_take_file(default_path)
+        path = _select_take_file(self._record_path())
         if not path:
             return
         self.controls['RecordPath'].set_text(path)
@@ -304,29 +329,28 @@ class BNGLinkUI:
 
     def refresh(self):
         link = receiver.link()
-        connected = bool(link and link['session'].connected)
-        if self.error:
-            status = f'●  Error: {self.error}'
-        elif connected:
-            host, port = link['session'].beamng_addr
-            status = f'●  Connected to {host}:{port}'
-        else:
-            status = '●  Disconnected'
-        self.controls['Status'].set_text(status)
+        running = link is not None
+        status = f'●  Error: {self.error}' if self.error else f'●  {link["session"].status_label() if running else "Disconnected"}'
+        recording = bool(running and link['usd'].active)
+        snapshot = (status, running, self.advanced, recording, receiver.live_preview)
+        if snapshot == self._last_state:
+            return
+        self._last_state = snapshot
 
-        settings_enabled = link is None
+        self.controls['Status'].set_text(status)
+        settings_enabled = not running and self.advanced
         for name in ('BeamNGHost', 'BeamNGPort', 'ReceiverHost', 'ReceiverPort'):
             self.controls[name].set_is_enabled(settings_enabled)
+        self.controls['Advanced'].set_is_enabled(not running)
+        self.controls['Advanced'].set_is_checked(self.advanced)
         self.controls['ToggleReceiverText'].set_text(
-            'Stop receiver' if link else 'Start receiver')
-
-        recording = bool(link and link['usd'].active)
-        self.controls['ToggleRecording'].set_is_enabled(link is not None)
+            'Stop receiver' if running else 'Start receiver')
+        self.controls['ToggleRecording'].set_is_enabled(running)
         self.controls['ToggleRecordingText'].set_text(
             'Stop recording' if recording else 'Start recording')
         self.controls['LivePreview'].set_is_checked(receiver.live_preview)
         self.controls['LoadRecord'].set_is_enabled(take_import is not None)
-        self.controls['ClearTextures'].set_is_enabled(link is None)
+        self.controls['ClearTextures'].set_is_enabled(not running)
 
 
 def open_ui():
@@ -334,13 +358,13 @@ def open_ui():
     previous = getattr(unreal, '_bng_link_ui', None)
     if previous is not None:
         previous.close()
-    existing = unreal.load_asset(ASSET_PATH)
-    if existing is not None:
-        subsystem.unregister_tab_by_id(subsystem.get_tab_id_from_blueprint(existing))
-        if not unreal.EditorAssetLibrary.delete_asset(ASSET_PATH):
-            raise RuntimeError(f'Could not replace {ASSET_PATH}')
+    blueprint = unreal.load_asset(ASSET_PATH) if unreal.EditorAssetLibrary.does_asset_exist(ASSET_PATH) else None
+    if blueprint is not None:
+        subsystem.unregister_tab_by_id(subsystem.get_tab_id_from_blueprint(blueprint))
+    else:
+        blueprint = _build_blueprint()
 
-    widget = subsystem.spawn_and_register_tab(_build_blueprint())
+    widget = subsystem.spawn_and_register_tab(blueprint)
     if widget is None:
         raise RuntimeError(f'Could not open {ASSET_PATH}')
     controller = BNGLinkUI(widget)

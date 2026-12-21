@@ -1,3 +1,4 @@
+import hashlib
 import json
 import importlib
 import struct
@@ -9,12 +10,6 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-if 'numba' not in sys.modules:
-    numba = types.ModuleType('numba')
-    numba.njit = lambda *args, **kwargs: lambda function: function
-    numba.prange = range
-    sys.modules['numba'] = numba
 
 import bnglink
 import bnglink.transport as transport
@@ -82,9 +77,9 @@ class FakeSocket:
         self.sent.append((data, address))
 
 
-def packet(kind, transfer_id, chunk, count, payload):
+def packet(kind, transfer_id, chunk, count, payload, token=0x0123456789ABCDEF):
     return bnglink.HEADER.pack(
-        bnglink.HEADER_MAGIC, kind, transfer_id, chunk, count
+        bnglink.HEADER_MAGIC, kind, token, transfer_id, chunk, count
     ) + payload
 
 
@@ -120,7 +115,8 @@ def tiny_init_payload(vehicle_id=42, include_geometry=True, include_texture=True
         skin = np.zeros(1, dtype=bnglink.SKIN_DTYPE)
         skin['nodes'][0] = [1, -1, -1, -1]
         payload += (
-            np.zeros(3, dtype='<f4').tobytes()
+            np.zeros(3, dtype='<f4').tobytes()  # initNodes
+            + np.zeros(3, dtype='<f4').tobytes()
             + np.zeros(3, dtype='<f4').tobytes()
             + np.zeros(4, dtype='<f4').tobytes()
             + np.zeros(3, dtype='<u4').tobytes()
@@ -163,12 +159,13 @@ class UdpCommTests(unittest.TestCase):
         self.comm.buffered_bytes = 0
         self.comm.last_completed_transfer_ids = {}
         self.comm.highest_transfer_ids = {}
+        self.comm.session_tokens = {}
         self.received = []
         self.address = ('127.0.0.1', 6000)
 
-    def handle(self, kind, transfer_id, chunk, count, payload):
+    def handle(self, kind, transfer_id, chunk, count, payload, token=0x0123456789ABCDEF):
         self.comm.handle(
-            packet(kind, transfer_id, chunk, count, payload),
+            packet(kind, transfer_id, chunk, count, payload, token=token),
             self.address,
             lambda received_kind, data: self.received.append((received_kind, data)),
         )
@@ -200,6 +197,14 @@ class UdpCommTests(unittest.TestCase):
             (bnglink.KIND_UPDATE, b'old-session'),
             (bnglink.KIND_UPDATE, b'new-session'),
         ], self.received)
+
+    def test_header_is_28_bytes_and_aligns_single_chunk_stream(self):
+        self.assertEqual(28, bnglink.HEADER.size)
+        raw = sync_payload(42)
+        self.handle(bnglink.KIND_STREAM, 1, 0, 1, raw)
+        _, view = self.received[0]
+        vehicles, _ = bnglink.BngDecoder().decode_stream(view)
+        self.assertEqual(0, vehicles[0]['node_raw'].ctypes.data % 4)
 
     def test_stream_single_chunk_is_delivered_as_buffer_view(self):
         self.handle(bnglink.KIND_STREAM, 7, 0, 1, b'sync-payload')
@@ -238,6 +243,17 @@ class UdpCommTests(unittest.TestCase):
             first.close()
 
         self.assertIn(f'{host}:{port}', str(caught.exception))
+
+    def test_session_token_rejects_spoofed_packets_and_rotates_on_restart(self):
+        self.handle(bnglink.KIND_UPDATE, 2, 0, 1, b'valid', token=0x1111)
+        self.handle(bnglink.KIND_UPDATE, 3, 0, 1, b'spoofed', token=0x2222)
+        self.handle(bnglink.KIND_UPDATE, 4, 0, 1, b'zero-token', token=0)
+        self.handle(bnglink.KIND_UPDATE, 1, 0, 1, b'new-session', token=0x2222)
+
+        self.assertEqual([
+            (bnglink.KIND_UPDATE, b'valid'),
+            (bnglink.KIND_UPDATE, b'new-session'),
+        ], self.received)
 
 
 class DecoderTests(unittest.TestCase):
@@ -393,6 +409,7 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(43, data['vehicle_id'])
         self.assertEqual([1], data['node_ids'])
         self.assertEqual(b'tex0', data['textures'][0]['data'])
+        self.assertEqual(hashlib.sha1(b'tex0').hexdigest(), data['textures'][0]['content_hash'])
         self.assertEqual(7, data['props'][0]['pid'])
         self.assertEqual(list(range(12)), data['props'][0]['bind_matrix'])
 
@@ -405,14 +422,15 @@ class DecoderTests(unittest.TestCase):
         self.assertIn('verts', second['parts'][0])
 
     def test_missing_cached_asset_raises(self):
-        with self.assertRaises(bnglink.MissingAsset):
+        with self.assertRaises(bnglink.MissingAsset) as ctx:
             self.decoder.decode(bnglink.KIND_BULK, tiny_init_payload(43, False, False))
+        self.assertEqual(['geom:tiny', 'tex:shared'], sorted(ctx.exception.keys))
 
     def test_init_rejects_invalid_material_and_skin_indices(self):
         invalid_material = bytearray(tiny_init_payload())
         meta_len = struct.unpack_from('<I', invalid_material, 0)[0]
         meta = json.loads(invalid_material[4:4 + meta_len])
-        meta['materials'][0]['baseColorTexture'] = 1
+        meta['materials'][0]['layers'] = [{'baseColorTexture': 1}]
         with self.assertRaises(ValueError):
             self.decoder.decode(
                 bnglink.KIND_BULK,
@@ -423,6 +441,55 @@ class DecoderTests(unittest.TestCase):
         meta['nodeIds'] = [2]
         with self.assertRaises(ValueError):
             self.decoder.decode(bnglink.KIND_BULK, framed(meta, data))
+
+    def test_init_decodes_and_caches_init_nodes(self):
+        _, first = self.decoder.decode(bnglink.KIND_BULK, tiny_init_payload(42, True, True))
+        self.assertEqual((1, 3), first['init_nodes'].shape)
+        self.assertEqual(np.float32, first['init_nodes'].dtype)
+        _, second = self.decoder.decode(bnglink.KIND_BULK, tiny_init_payload(43, False, False))
+        np.testing.assert_array_equal(first['init_nodes'], second['init_nodes'])
+
+    def test_decode_sync_rejects_node_count_mismatch_for_known_vehicle(self):
+        self.decoder.decode(bnglink.KIND_BULK, tiny_init_payload(vehicle_id=42))
+        bad_sync = (
+            struct.pack('<2I', 1, 1) + struct.pack('<d', 1.5)
+            + struct.pack('<2I', 42, 2) + np.zeros(6, dtype='<f4').tobytes()
+            + struct.pack('<3f', 0.0, 0.0, 0.0)
+            + struct.pack('<5I', 0, 0, 0, 0, 0)
+        )
+        with self.assertRaises(ValueError):
+            self.decoder.decode(bnglink.KIND_STREAM, bad_sync)
+
+    def test_hash_textures_false_skips_sha1_and_true_hashes_in_parallel(self):
+        # Build a multi-texture init payload
+        meta, payload = self.decoder.decode_framed(tiny_init_payload(42, True, False))
+        blobs = [f'tex-data-{i}'.encode() * 1024 for i in range(6)]
+        meta['textures'] = []
+        offset = 0
+        for i, blob in enumerate(blobs):
+            meta['textures'].append({
+                'key': f'tex:multi:{i}',
+                'name': f't{i}.png',
+                'mime': 'image/png',
+                'offset': offset,
+                'size': len(blob),
+            })
+            offset += len(blob)
+        multi_payload = framed(meta, payload + b''.join(blobs))
+
+        no_hash = bnglink.BngDecoder(hash_textures=False)
+        _, decoded_no_hash = no_hash.decode(bnglink.KIND_BULK, multi_payload)
+        self.assertEqual(len(blobs), len(decoded_no_hash['textures']))
+        for tex in decoded_no_hash['textures']:
+            self.assertNotIn('content_hash', tex)
+
+        with_hash = bnglink.BngDecoder(hash_textures=True)
+        _, decoded_hash = with_hash.decode(bnglink.KIND_BULK, multi_payload)
+        self.assertEqual(
+            [hashlib.sha1(b).hexdigest() for b in blobs],
+            [tex['content_hash'] for tex in decoded_hash['textures']],
+        )
+        bnglink.shutdown_workers()
 
 
 class SkinningBatchTests(unittest.TestCase):
@@ -459,13 +526,15 @@ class SkinningBatchTests(unittest.TestCase):
         node_pos = np.array([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)], np.float32)
         per_part = []
         for part in parts:
+            plan = bnglink.prepare_skin(part, len(node_pos))
             out = np.empty((part['ref_idx'].shape[0], 3), np.float32)
-            self.decoder.deform_body(node_pos, part, out)
-            per_part.append(out)
+            bnglink.deform_skin(plan, node_pos, out)
+            per_part.append(out[plan['inv_perm']])
+        merged_plan = bnglink.prepare_skin(merged, len(node_pos))
         batched = np.empty((total, 3), np.float32)
-        self.decoder.deform_body(node_pos, merged, batched)
+        bnglink.deform_skin(merged_plan, node_pos, batched)
 
-        np.testing.assert_array_equal(np.concatenate(per_part), batched)
+        np.testing.assert_allclose(np.concatenate(per_part), batched[merged_plan['inv_perm']], rtol=1e-6, atol=1e-6)
 
     def test_broken_beam_hides_faces_using_both_locator_nodes(self):
         part = {
@@ -503,104 +572,6 @@ def axis_rotation(axis, angle):
     return np.eye(3) + np.sin(angle) * k + (1 - np.cos(angle)) * k @ k
 
 
-class RigidifyTests(unittest.TestCase):
-    TOLERANCE = 1e-3
-
-    def setUp(self):
-        self.decoder = bnglink.BngDecoder()
-        rng = np.random.default_rng(7)
-        self.rest = rng.uniform(-2.0, 2.0, (12, 3)).astype(np.float32)
-        # Part 0 depends on nodes 0..5, part 1 on nodes 6..11
-        self.skin = {
-            'ref_idx': np.array([0, 1, 6, 7], np.int32),
-            'px_idx': np.array([2, 3, 8, 9], np.int32),
-            'py_idx': np.array([4, 5, 10, 11], np.int32),
-            'pz_idx': np.array([1, 0, 7, 6], np.int32),
-            'pz_valid': np.array([True, False, True, False]),
-            'coords_clipped': rng.uniform(0.0, 1.0, (4, 3)).astype(np.float32),
-            'coords_residual': np.zeros((4, 3), np.float32),
-        }
-        self.ranges = [(0, 2), (2, 4)]
-        node_idx, node_start = bnglink.part_node_sets(self.skin, self.ranges)
-        count = len(self.rest)
-        self.state = {
-            'vehicle_ref': np.empty((count, 3)),
-            'vehicle_q': np.array((1.0, 0.0, 0.0, 0.0)),
-            'vehicle_t': np.zeros(3),
-            'nodes': np.empty((count, 3)),
-            'node_idx': node_idx,
-            'node_start': node_start,
-            'ref_nodes': np.empty((len(node_idx), 3)),
-            'part_q': np.tile((1.0, 0.0, 0.0, 0.0), (2, 1)),
-            'part_t': np.zeros((2, 3)),
-            'modes': np.empty(2, np.int8),
-        }
-        bnglink.nodes_to_skin_axes(self.rest, self.state['vehicle_ref'])
-        self.state['ref_nodes'][:] = self.state['vehicle_ref'][node_idx]
-
-    def moved_rest(self):
-        rotation = axis_rotation((0.3, 0.5, 0.8), 0.7)
-        return (self.rest @ rotation.T + (10.0, -4.0, 2.0)).astype(np.float32)
-
-    def rigidify(self, node_pos):
-        s = self.state
-        bnglink.rigidify(node_pos, s['vehicle_ref'], s['vehicle_q'], s['vehicle_t'], s['nodes'],
-                         s['node_idx'], s['node_start'], s['ref_nodes'], s['part_q'], s['part_t'],
-                         self.TOLERANCE, s['modes'])
-        return list(s['modes'])
-
-    def assert_parts_match_nodes(self):
-        s = self.state
-        for p in range(len(self.ranges)):
-            begin, end = s['node_start'][p], s['node_start'][p + 1]
-            shown = s['ref_nodes'][begin:end] @ quat_matrix(s['part_q'][p]).T + s['part_t'][p]
-            error = np.linalg.norm(shown - s['nodes'][s['node_idx'][begin:end]], axis=1).max()
-            self.assertLess(error, self.TOLERANCE)
-
-    def test_part_node_sets(self):
-        np.testing.assert_array_equal(np.arange(12), self.state['node_idx'])
-        np.testing.assert_array_equal([0, 6, 12], self.state['node_start'])
-
-    def test_rigid_vehicle_motion_keeps_all_parts(self):
-        moved = self.moved_rest()
-
-        self.assertEqual([bnglink.RIGID_KEEP, bnglink.RIGID_KEEP], self.rigidify(moved))
-        np.testing.assert_allclose(self.state['nodes'], self.state['vehicle_ref'], atol=1e-4)
-
-        rest_out = np.empty((4, 3), np.float32)
-        moved_out = np.empty((4, 3), np.float32)
-        self.decoder.deform_body(self.rest, self.skin, rest_out)
-        self.decoder.deform_body(moved, self.skin, moved_out)
-        bnglink.to_vehicle_space(moved_out, self.state['vehicle_q'], self.state['vehicle_t'], moved_out)
-        np.testing.assert_allclose(moved_out, rest_out, atol=1e-4)
-
-    def test_deform_xform_matches_separate_to_vehicle_space(self):
-        moved = self.moved_rest()
-        self.rigidify(moved)
-        q, t = self.state['vehicle_q'], self.state['vehicle_t']
-
-        two_pass = np.empty((4, 3), np.float32)
-        self.decoder.deform_body(moved, self.skin, two_pass)
-        bnglink.to_vehicle_space(two_pass, q, t, two_pass)
-
-        xform = np.empty((3, 4))
-        bnglink.vehicle_space_xform(q, t, xform)
-        fused = np.empty((4, 3), np.float32)
-        self.decoder.deform_body(moved, self.skin, fused, xform)
-
-        np.testing.assert_allclose(fused, two_pass, rtol=0, atol=1e-6)
-
-    def test_deformed_part_is_reskinned_and_rigid_part_follows(self):
-        moved = self.moved_rest()
-        moved[9] += (0.05, 0.0, 0.0)
-
-        modes = self.rigidify(moved)
-
-        self.assertIn(modes[0], (bnglink.RIGID_KEEP, bnglink.RIGID_MOVED))
-        self.assertEqual(bnglink.RIGID_RESKIN, modes[1])
-        self.assert_parts_match_nodes()
-
-
 class UePropTransformTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -609,32 +580,24 @@ class UePropTransformTests(unittest.TestCase):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ue5'))
         cls.transforms = importlib.import_module('transforms')
 
-    def test_prop_matrices_batch_matches_per_prop_loop(self):
-        rng = np.random.default_rng(3)
-        rows = rng.standard_normal((5, 12)).astype(np.float32)
-        offsets = rng.standard_normal((5, 4, 4))
-        offsets[:, 3, :] = (0.0, 0.0, 0.0, 1.0)
-
-        batched = self.transforms.prop_matrices_batch(rows, offsets)
-
-        for i in range(len(rows)):
-            expected = offsets[i] @ self.transforms.mat12_to_matrix(rows[i])
-            np.testing.assert_allclose(batched[i], expected, rtol=1e-12, atol=1e-12)
-
     def test_ue_prop_matrices_matches_per_prop_conversion(self):
         rng = np.random.default_rng(5)
         rows = rng.standard_normal((5, 12)).astype(np.float32)
         offsets = rng.standard_normal((5, 4, 4))
         offsets[:, 3, :] = (0.0, 0.0, 0.0, 1.0)
 
-        batched = self.transforms.ue_prop_matrices(rows, offsets)
-
         t = self.transforms
+        ue_offsets = t.BNG_TO_UE_4D @ offsets
+        batched = t.ue_prop_matrices(rows, ue_offsets)
+        scratch = t.prop_scratch(len(rows))
+        batched_scratch = t.ue_prop_matrices(rows, ue_offsets, scratch)
+
         for i in range(len(rows)):
             expected = t.BNG_TO_UE_4D @ (offsets[i] @ t.mat12_to_matrix(rows[i])) @ t.BNG_TO_UE_4D
             expected[:3, :3] = expected[:3, :3] @ t.PROP_AXIS_CORRECTION
             expected[:3, 3] *= t.BNG_SCALE
             np.testing.assert_allclose(batched[i], expected, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(batched_scratch[i], expected, rtol=1e-12, atol=1e-12)
 
 
 class UeMeshTests(unittest.TestCase):
@@ -650,7 +613,7 @@ class UeMeshTests(unittest.TestCase):
         uvs = np.zeros((6, 2), dtype=np.float32)
         uvs[5] = (0.5, 0.5)
 
-        vertex_corners, indices = self.mesh.unique_corners(corners, uvs, np.zeros_like(uvs))
+        vertex_corners, indices = bnglink.unique_corners(corners, uvs, np.zeros_like(uvs))
 
         self.assertEqual([0, 1, 2, 5], vertex_corners.tolist())
         self.assertEqual([0, 1, 2, 2, 1, 3], indices.tolist())
@@ -736,16 +699,13 @@ class GpuSkinTests(unittest.TestCase):
         return positions, normals, tangents
 
     def test_skin_vertex_dtype_matches_cpp_layout(self):
-        self.assertEqual(68, self.gpu_skin.SKIN_VERTEX_DTYPE.itemsize)
+        self.assertEqual(80, self.gpu_skin.SKIN_VERTEX_DTYPE.itemsize)
 
     def test_shader_positions_match_cpu_skinning(self):
-        expected = np.empty((2, 3), dtype=np.float32)
-        bnglink.deform_skin(
-            self.bng_nodes,
-            self.skin['ref_idx'], self.skin['px_idx'], self.skin['py_idx'], self.skin['pz_idx'],
-            self.skin['pz_valid'], self.skin['coords_clipped'], self.skin['coords_residual'],
-            bnglink.IDENTITY_XFORM, expected,
-        )
+        plan = bnglink.prepare_skin(self.skin, len(self.bng_nodes))
+        permuted = np.empty((2, 3), dtype=np.float32)
+        bnglink.deform_skin(plan, self.bng_nodes, permuted)
+        expected = permuted[plan['inv_perm']]
         expected_ue = np.column_stack((-expected[:, 2], expected[:, 0], expected[:, 1])).astype(np.float32) * 100.0
 
         positions, _, _ = self.shader_reference(self.ue_nodes)
@@ -765,6 +725,185 @@ class GpuSkinTests(unittest.TestCase):
 
         np.testing.assert_allclose(normals, self.normals @ rotation.T, rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(tangents, self.tangents[:, :3] @ rotation.T, rtol=1e-5, atol=1e-5)
+
+    def test_build_body_aligns_skin_axes_normals_and_positions_with_init_nodes(self):
+        if 'unreal' not in sys.modules:
+            sys.modules['unreal'] = types.ModuleType('unreal')
+        body_mesh = importlib.import_module('body_mesh')
+        transforms = importlib.import_module('transforms')
+
+        # BeamNG node space: +Z up, +Y fwd, +X right -> UE5: +Z up, +X fwd, +Y right
+        init_nodes = self.bng_nodes.copy()
+        skin_verts = np.empty((3, 3), dtype=np.float32)
+        bnglink.nodes_to_skin_axes(init_nodes[:3], skin_verts)
+        # Upward (+Z) normal and forward (+Y) tangent in BeamNG node space, stored in skin axes like BngDecoder does
+        bng_normals = np.array(((0.0, 0.0, 1.0),) * 3, dtype=np.float32)
+        bng_tangents = np.array(((0.0, 1.0, 0.0, 1.0),) * 3, dtype=np.float32)
+        skin_normals = np.empty_like(bng_normals)
+        skin_tangents = bng_tangents.copy()
+        bnglink.nodes_to_skin_axes(bng_normals, skin_normals)
+        bnglink.nodes_to_skin_axes(bng_tangents, skin_tangents)
+
+        part = {
+            'name': 'roof',
+            'verts': skin_verts,
+            'faces': np.array(((0, 1, 2),), dtype=np.uint32),
+            'normals': skin_normals,
+            'tangents': skin_tangents,
+            'uvs': np.zeros((3, 2), dtype=np.float32),
+            'uvs2': np.zeros((3, 2), dtype=np.float32),
+            'material_ids': np.array((0,), dtype=np.uint32),
+            'switch_ids': np.array((-1,), dtype=np.int32),
+            'ref_idx': np.zeros(3, dtype=np.int32),
+            'px_idx': np.ones(3, dtype=np.int32),
+            'py_idx': np.full(3, 2, dtype=np.int32),
+            'pz_idx': np.full(3, 3, dtype=np.int32),
+            'pz_valid': np.ones(3, dtype=bool),
+            'coords_clipped': np.zeros((3, 3), dtype=np.float32),
+            'coords_residual': np.zeros((3, 3), dtype=np.float32),
+        }
+        body = body_mesh.build_body([part], 'test:skin_axes_alignment', init_nodes)
+        expected_positions = transforms.bng_to_unreal(init_nodes[:3])
+        np.testing.assert_allclose(body['positions'], expected_positions, atol=1e-5)
+        # Upward normal stays +Z in UE5; forward tangent (+Y in BeamNG) becomes +X in UE5
+        np.testing.assert_allclose(body['normals'], np.array(((0.0, 0.0, 1.0),) * 3), atol=1e-6)
+        np.testing.assert_allclose(body['tangents'][:, :3], np.array(((1.0, 0.0, 0.0),) * 3), atol=1e-6)
+        # Verify GPU skinning reproduces +Z upward normals at bind pose
+        saved = self.records
+        try:
+            self.records = body['skin_vertices']
+            _, shader_normals, shader_tangents = self.shader_reference(transforms.bng_to_unreal(init_nodes).astype(np.float32))
+        finally:
+            self.records = saved
+        np.testing.assert_allclose(shader_normals, np.array(((0.0, 0.0, 1.0),) * 3), atol=1e-6)
+        np.testing.assert_allclose(shader_tangents, np.array(((1.0, 0.0, 0.0),) * 3), atol=1e-6)
+
+
+def camera_trailer(
+    pos=(1.0, 2.0, 3.0), quat=(0.0, 0.0, 0.0, 1.0), fov_deg=55.0,
+    focus_dist=12.5, fstop=2.8, blades=6.0, anamorphic=1.0,
+    flags=bnglink.CAMERA_FLAG_DOF, magic=bnglink.CAMERA_MAGIC,
+):
+    return bnglink.CAMERA_STRUCT.pack(
+        magic, *pos, *quat, fov_deg, focus_dist, fstop, blades, anamorphic, flags)
+
+
+class CameraStreamTests(unittest.TestCase):
+    def setUp(self):
+        self.decoder = bnglink.BngDecoder()
+
+    def test_decode_stream_parses_optional_camera_trailer(self):
+        trailer = camera_trailer(pos=(10.0, -5.0, 2.5), quat=(0.1, 0.2, 0.3, 0.92736185), fov_deg=60.0)
+        vehicles, camera = self.decoder.decode_stream(memoryview(sync_payload(42) + trailer))
+
+        self.assertEqual([42], [v['vehicle_id'] for v in vehicles])
+        self.assertIsNotNone(camera)
+        self.assertEqual(1.5, camera['sim_time'])
+        self.assertEqual((10.0, -5.0, 2.5), camera['pos'])
+        self.assertAlmostEqual(60.0, camera['fov_deg'], places=5)
+        self.assertTrue(camera['dof_enabled'])
+        self.assertAlmostEqual(12.5, camera['focus_dist'], places=5)
+        self.assertAlmostEqual(2.8, camera['fstop'], places=5)
+        self.assertAlmostEqual(6.0, camera['aperture_blades'], places=5)
+        self.assertAlmostEqual(1.0, camera['anamorphic'], places=5)
+
+    def test_decode_stream_accepts_camera_only_frame(self):
+        header = struct.pack('<2Id', 7, 0, 4.25)
+        vehicles, camera = self.decoder.decode_stream(header + camera_trailer(flags=0))
+
+        self.assertEqual([], vehicles)
+        self.assertEqual(4.25, camera['sim_time'])
+        self.assertFalse(camera['dof_enabled'])
+
+    def test_decode_stream_rejects_bad_camera_magic_and_invalid_values(self):
+        base = sync_payload(42)
+        for bad in (
+            camera_trailer(magic=b'NOPE'),
+            camera_trailer(fov_deg=0.0),
+            camera_trailer(fov_deg=180.0),
+            camera_trailer(pos=(float('nan'), 0.0, 0.0)),
+            camera_trailer()[:-1],
+        ):
+            with self.assertRaises(ValueError):
+                self.decoder.decode_stream(base + bad)
+
+    def test_camera_focal_length_and_beamng_orientation_match_blender_and_ue5(self):
+        # 24 mm vertical sensor at 90 deg vertical FOV -> 12 mm focal length
+        self.assertAlmostEqual(12.0, bnglink.camera_focal_length_mm(90.0), places=6)
+
+        repo_root = Path(__file__).resolve().parents[1]
+        saved_modules = {k: sys.modules.get(k) for k in ('unreal', 'bpy', 'mesh', 'vehicle')}
+        try:
+            unreal = sys.modules.get('unreal') or types.ModuleType('unreal')
+            unreal.Quat = lambda x, y, z, w: (x, y, z, w)
+            sys.modules['unreal'] = unreal
+            ue_spec = importlib.util.spec_from_file_location('_test_ue_transforms', repo_root / 'ue5' / 'transforms.py')
+            ue_transforms = importlib.util.module_from_spec(ue_spec)
+            ue_spec.loader.exec_module(ue_transforms)
+
+            for stub in ('bpy', 'mesh', 'vehicle'):
+                sys.modules[stub] = types.ModuleType(stub)
+            bl_spec = importlib.util.spec_from_file_location('_test_bl_camera', repo_root / 'blender' / 'camera.py')
+            bl_camera = importlib.util.module_from_spec(bl_spec)
+            bl_spec.loader.exec_module(bl_camera)
+        finally:
+            for k, prev in saved_modules.items():
+                if prev is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = prev
+
+        # Mirrors BeamNG mathlib.lua LuaQuat:setFromDir + Realtime.lua conjugation
+        def bng_quat_from_dir(direction, up=(0.0, 0.0, 1.0)):
+            d = np.asarray(direction, dtype=np.float64)
+            d /= np.linalg.norm(d)
+            r = np.cross(d, up)
+            r /= np.linalg.norm(r)
+            u = np.cross(r, d)
+            u /= np.linalg.norm(u)
+            m = np.vstack((r, d, u))
+            trace = m[0, 0] + m[1, 1] + m[2, 2]
+            if trace > 0.0:
+                s = float(np.sqrt(trace + 1.0))
+                w = s * 0.5
+                s = 0.5 / s
+                x, y, z = (m[2, 1] - m[1, 2]) * s, (m[0, 2] - m[2, 0]) * s, (m[1, 0] - m[0, 1]) * s
+            else:
+                i = int(np.argmax((m[0, 0], m[1, 1], m[2, 2])))
+                j, k = (i + 1) % 3, (i + 2) % 3
+                q = [0.0, 0.0, 0.0]
+                s = float(np.sqrt((m[i, i] - m[j, j]) - (m[k, k] - 1.0)))
+                q[i] = s * 0.5
+                s = 0.5 / s
+                q[j], q[k], w = (m[j, i] + m[i, j]) * s, (m[k, i] + m[i, k]) * s, (m[k, j] - m[j, k]) * s
+                x, y, z = q
+            return (x, y, z, w), r, d, u
+
+        swap = ue_transforms.BNG_TO_UE_4D[:3, :3]
+        poses = (
+            ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+            ((0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
+            ((-1.0, 0.0, -0.5), (0.0, 0.0, 1.0)),
+            ((-0.6, -0.7, -0.3), (0.0, 0.0, 1.0)),
+            ((0.5, 0.8, 0.2), (0.3, 0.0, 0.9)),
+        )
+        for direction, up in poses:
+            (bx, by, bz, bw), right, fwd, cam_up = bng_quat_from_dir(direction, up)
+            # Realtime.lua conjugates BeamNG's quat to active Hamilton (qx, qy, qz, qw)
+            quat = (-bx, -by, -bz, bw)
+
+            # Production blender/camera.bng_quat_to_blender maps (-Z, +Y, +X) -> (fwd, up, right)
+            r_blender = quat_matrix(bl_camera.bng_quat_to_blender(quat))
+            np.testing.assert_allclose(r_blender @ (0, 0, -1), fwd, atol=1e-6)
+            np.testing.assert_allclose(r_blender @ (0, 1, 0), cam_up, atol=1e-6)
+            np.testing.assert_allclose(r_blender @ (1, 0, 0), right, atol=1e-6)
+
+            # Production ue5/transforms.bng_quat_to_unreal maps (+X, +Y, +Z) -> swap(fwd, right, up)
+            ux, uy, uz, uw = ue_transforms.bng_quat_to_unreal(quat)
+            r_ue = quat_matrix((uw, ux, uy, uz))
+            np.testing.assert_allclose(r_ue @ (1, 0, 0), swap @ fwd, atol=1e-6)
+            np.testing.assert_allclose(r_ue @ (0, 1, 0), swap @ right, atol=1e-6)
+            np.testing.assert_allclose(r_ue @ (0, 0, 1), swap @ cam_up, atol=1e-6)
 
 
 if __name__ == '__main__':

@@ -26,23 +26,23 @@ local DEFAULT_LICENSE_PLATE_DESIGN = 'vehicles/common/licenseplates/default/lice
 local PAINT_SCALAR_FIELDS = {'metallic', 'roughness', 'clearcoat', 'clearcoatRoughness'}
 local PAINT_EPSILON = 0.000001
 local LAYER_TEXTURES = {
-  {'normalTexture', 'normalMap', 'normalMapUseUV'},
-  {'metallicTexture', 'metallicMap', 'metallicMapUseUV'},
-  {'roughnessTexture', 'roughnessMap', 'roughnessMapUseUV'},
-  {'aoTexture', 'ambientOcclusionMap', 'ambientOcclusionMapUseUV'},
-  {'opacityTexture', 'opacityMap', 'opacityMapUseUV'},
-  {'overlayTexture', 'overlayMap', 'overlayMapUseUV'},
-  {'specularTexture', 'specularMap', 'specularMapUseUV'},
-  {'reflectivityTexture', 'reflectivityMap', 'reflectivityMapUseUV'},
-  {'emissiveTexture', 'emissiveMap', 'emissiveMapUseUV'},
-  {'clearCoatTexture', 'clearCoatMap', 'clearCoatMapUseUV'},
-  {'clearCoatRoughnessTexture', 'clearCoatRoughnessMap', 'clearCoatMapUseUV'},
-  {'detailBaseColorTexture', 'detailMap', 'detailMapUseUV'},
-  {'detailMetallicTexture', 'metallicDetailMap', 'detailMapUseUV'},
-  {'detailRoughnessTexture', 'roughnessDetailMap', 'detailMapUseUV'},
-  {'detailAoTexture', 'ambientOcclusionDetailMap', 'detailMapUseUV'},
-  {'detailOpacityTexture', 'opacityDetailMap', 'opacityDetailMapUseUV'},
-  {'detailNormalTexture', 'detailNormalMap', 'normalDetailMapUseUV'},
+  {'normalTexture', 'normalMap', 'normalMapUseUV', 'normalUseUV1'},
+  {'metallicTexture', 'metallicMap', 'metallicMapUseUV', 'metallicUseUV1'},
+  {'roughnessTexture', 'roughnessMap', 'roughnessMapUseUV', 'roughnessUseUV1'},
+  {'aoTexture', 'ambientOcclusionMap', 'ambientOcclusionMapUseUV', 'aoUseUV1'},
+  {'opacityTexture', 'opacityMap', 'opacityMapUseUV', 'opacityUseUV1'},
+  {'overlayTexture', 'overlayMap', 'overlayMapUseUV', 'overlayUseUV1'},
+  {'specularTexture', 'specularMap', 'specularMapUseUV', 'specularUseUV1'},
+  {'reflectivityTexture', 'reflectivityMap', 'reflectivityMapUseUV', 'reflectivityUseUV1'},
+  {'emissiveTexture', 'emissiveMap', 'emissiveMapUseUV', 'emissiveUseUV1'},
+  {'clearCoatTexture', 'clearCoatMap', 'clearCoatMapUseUV', 'clearCoatUseUV1'},
+  {'clearCoatRoughnessTexture', 'clearCoatRoughnessMap', 'clearCoatMapUseUV', 'clearCoatRoughnessUseUV1'},
+  {'detailBaseColorTexture', 'detailMap', 'detailMapUseUV', 'detailBaseColorUseUV1'},
+  {'detailMetallicTexture', 'metallicDetailMap', 'detailMapUseUV', 'detailMetallicUseUV1'},
+  {'detailRoughnessTexture', 'roughnessDetailMap', 'detailMapUseUV', 'detailRoughnessUseUV1'},
+  {'detailAoTexture', 'ambientOcclusionDetailMap', 'detailMapUseUV', 'detailAoUseUV1'},
+  {'detailOpacityTexture', 'opacityDetailMap', 'opacityDetailMapUseUV', 'detailOpacityUseUV1'},
+  {'detailNormalTexture', 'detailNormalMap', 'normalDetailMapUseUV', 'detailNormalUseUV1'},
 }
 
 -- Dynamic decals are exported once per init/update, plate renders once per vehicle and format
@@ -192,38 +192,59 @@ local function resolveTexturePath(filepath, veh, dynamicKind)
   return #found == 1 and found[1] or nil
 end
 
+local PNG_HEADER = '\137PNG\r\n\26\n'
+local PNG_IEND = '\0\0\0\0IEND\174B`\130'
+
+local function isValidPng(data)
+  return type(data) == 'string' and #data >= 45
+    and data:sub(1, 8) == PNG_HEADER
+    and data:sub(-12) == PNG_IEND
+end
+
+local function readFileBytes(filePath)
+  local f = io.open(filePath, 'rb')
+  if not f then
+    return nil
+  end
+  local data = f:read('*all')
+  f:close()
+  return data
+end
+
 -- textureByPath is an optional per-init cache, false marks paths that failed to resolve
 local function readTextureEntry(filepath, veh, textureByPath)
   if textureByPath and textureByPath[filepath] ~= nil then
-    return textureByPath[filepath]
+    return textureByPath[filepath] or nil
   end
 
   local dynamicKind = dynamicTextureKind(filepath)
   local resolved = resolveTexturePath(filepath, veh, dynamicKind)
-  if not resolved then
-    if textureByPath then
-      textureByPath[filepath] = false
+  local entry = nil
+  if resolved then
+    local _, filename, ext = path.split(resolved)
+    local data
+    if ext == 'dds' then
+      local pngPath = '/temp/' .. resolved .. '.png'
+      data = readFileBytes(pngPath)
+      if not isValidPng(data) then
+        data = convertDDSToPNG(resolved, pngPath) and readFileBytes(pngPath) or nil
+        if not isValidPng(data) then
+          data = nil
+        end
+      end
+    else
+      data = readFileBytes(resolved)
+      if not data or #data == 0 then
+        data = nil
+      end
     end
-    return nil
+    if data then
+      entry = {data = data, mime = mimeType(ext), name = filename, source = filepath, dynamicKind = dynamicKind}
+    end
   end
 
-  local _, filename, ext = path.split(resolved)
-  local readPath = resolved
-  if ext == 'dds' then
-    readPath = '/temp/' .. resolved .. '.png'
-    if not FS:fileExists(readPath) and not convertDDSToPNG(resolved, readPath) then
-      return nil
-    end
-  end
-
-  local f = io.open(readPath, 'rb')
-  if not f then
-    return nil
-  end
-  local entry = {data = f:read('*all'), mime = mimeType(ext), name = filename, source = filepath, dynamicKind = dynamicKind}
-  f:close()
   if textureByPath then
-    textureByPath[filepath] = entry
+    textureByPath[filepath] = entry or false
   end
   return entry
 end
@@ -270,10 +291,10 @@ local function flag(mat, field, layer)
   return mat:getField(field, layer) == '1'
 end
 
-local function addMaterialTexture(ctx, target, mat, field, mapField, layer, uvField, onlyWithTexture)
+local function addMaterialTexture(ctx, target, mat, field, mapField, layer, uvField, uvOutField)
   addTextureRef(ctx, target, field, mat:getField(mapField, layer))
-  if uvField and (not onlyWithTexture or target[field] ~= nil) then
-    target[field:gsub('Texture$', '') .. 'UseUV1'] = flag(mat, uvField, layer)
+  if target[field] ~= nil then
+    target[uvOutField] = flag(mat, uvField, layer)
   end
 end
 
@@ -294,11 +315,6 @@ local function findLayer(mat, field)
   return nil
 end
 
-local function firstStageField(mat, field)
-  local layer = findLayer(mat, field)
-  return layer and mat:getField(field, layer) or ''
-end
-
 local function parseFloats(str)
   local values = {}
   for token in str:gmatch('%S+') do
@@ -310,10 +326,14 @@ local function parseFloats(str)
   return values
 end
 
+local function linearChannel(v)
+  return v >= 0 and v ^ 2.2 or 0
+end
+
 local function srgbToLinear(values)
   if values then
     for i = 1, math.min(3, #values) do
-      values[i] = values[i] >= 0 and values[i] ^ 2.2 or 0
+      values[i] = linearChannel(values[i])
     end
   end
   return values
@@ -344,15 +364,24 @@ local function buildPaints(veh)
   return paints
 end
 
-local function paintsChanged(a, b)
+local function vehiclePaintsChanged(veh, cached)
+  if not cached then
+    return true
+  end
+  local metallic = veh:getMetallicPaintData()
   for i = 1, 3 do
-    for j = 1, 4 do
-      if math.abs(a[i].baseColor[j] - b[i].baseColor[j]) > PAINT_EPSILON then
-        return true
-      end
+    local c = i == 1 and veh.color or (i == 2 and veh.colorPalette0 or veh.colorPalette1)
+    local b = cached[i]
+    local bc = b.baseColor
+    if math.abs(linearChannel(c.x) - bc[1]) > PAINT_EPSILON
+        or math.abs(linearChannel(c.y) - bc[2]) > PAINT_EPSILON
+        or math.abs(linearChannel(c.z) - bc[3]) > PAINT_EPSILON
+        or math.abs(c.w - bc[4]) > PAINT_EPSILON then
+      return true
     end
+    local m = metallic[i]
     for _, field in ipairs(PAINT_SCALAR_FIELDS) do
-      if math.abs(a[i][field] - b[i][field]) > PAINT_EPSILON then
+      if math.abs(m[field] - b[field]) > PAINT_EPSILON then
         return true
       end
     end
@@ -381,15 +410,6 @@ local function findSubstrateLayer(mat, paintLayer)
   return (paintLayer == 0 and activeLayers > 1) and 1 or 0
 end
 
-local function findSkinOverlayLayer(mat, substrateLayer)
-  for layer = 0, 3 do
-    if layer ~= substrateLayer and mat:getField('baseColorMap', layer) ~= '' then
-      return layer
-    end
-  end
-  return nil
-end
-
 local function buildPaintDef(ctx, mat, substrateLayer)
   local paletteLayer = findLayer(mat, 'colorPaletteMap')
   if paletteLayer then
@@ -397,6 +417,7 @@ local function buildPaintDef(ctx, mat, substrateLayer)
     local opacityLayer = paletteOnTop and paletteLayer or substrateLayer
     local paint = {
       mode = 'palette',
+      substrateLayer = substrateLayer,
       paletteOnTop = paletteOnTop,
       paletteUseUV1 = flag(mat, 'colorPaletteMapUseUV', paletteLayer),
       diffuseUseUV1 = flag(mat, 'diffuseMapUseUV', paletteLayer),
@@ -465,9 +486,9 @@ local function buildMaterialLayers(ctx, mat, pbr15)
       detailNormalStrength = number(mat, 'detailNormalMapStrength', layerIndex),
     }
 
-    addMaterialTexture(ctx, layer, mat, 'baseColorTexture', pbr15 and 'baseColorMap' or 'colorMap', layerIndex, 'diffuseMapUseUV', true)
+    addMaterialTexture(ctx, layer, mat, 'baseColorTexture', pbr15 and 'baseColorMap' or 'colorMap', layerIndex, 'diffuseMapUseUV', 'baseColorUseUV1')
     for _, entry in ipairs(LAYER_TEXTURES) do
-      addMaterialTexture(ctx, layer, mat, entry[1], entry[2], layerIndex, entry[3], true)
+      addMaterialTexture(ctx, layer, mat, entry[1], entry[2], layerIndex, entry[3], entry[4])
     end
     layers[#layers + 1] = layer
   end
@@ -482,55 +503,8 @@ local function buildMaterialDef(ctx, name, mat)
   local paintLayer = findLayer(mat, 'colorPaletteMap') or findLayer(mat, 'instanceDiffuse')
   local substrateLayer = painted and findSubstrateLayer(mat, paintLayer) or 0
 
-  if pbr15 then
-    local normalLayer = mat:getField('normalMap', substrateLayer) ~= '' and substrateLayer or paintLayer or 0
-    addMaterialTexture(ctx, def, mat, 'normalTexture', 'normalMap', normalLayer, 'normalMapUseUV')
-    addMaterialTexture(ctx, def, mat, 'metallicTexture', 'metallicMap', substrateLayer, 'metallicMapUseUV')
-    addMaterialTexture(ctx, def, mat, 'roughnessTexture', 'roughnessMap', substrateLayer, 'roughnessMapUseUV')
-    local emissiveLayer = findLayer(mat, 'emissiveMap')
-    if emissiveLayer then
-      addMaterialTexture(ctx, def, mat, 'emissiveTexture', 'emissiveMap', emissiveLayer, 'emissiveMapUseUV')
-    end
-    def.metallicFactor = number(mat, 'metallicFactor', substrateLayer)
-    def.roughnessFactor = number(mat, 'roughnessFactor', substrateLayer)
-    def.emissiveFactor = parseFloats(firstStageField(mat, 'emissiveFactor'))
-    if not painted then
-      addMaterialTexture(ctx, def, mat, 'baseColorTexture', 'baseColorMap', substrateLayer, 'diffuseMapUseUV')
-      addMaterialTexture(ctx, def, mat, 'opacityTexture', 'opacityMap', substrateLayer, 'opacityMapUseUV')
-      local opacityLayer = findLayer(mat, 'opacityMap')
-      if not def.opacityTexture and opacityLayer then
-        addMaterialTexture(ctx, def, mat, 'opacityTexture', 'opacityMap', opacityLayer, 'opacityMapUseUV')
-      end
-      def.baseColorFactor = linearColor(mat, 'baseColorFactor', substrateLayer)
-        or srgbToLinear(parseFloats(firstStageField(mat, 'baseColorFactor')))
-      local skinLayer = findSkinOverlayLayer(mat, substrateLayer)
-      if skinLayer then
-        local colorUseUV1 = flag(mat, 'diffuseMapUseUV', skinLayer)
-        local opacityUseUV = mat:getField('opacityMapUseUV', skinLayer)
-        local skin = {colorUseUV1 = colorUseUV1, opacityUseUV1 = colorUseUV1}
-        if opacityUseUV ~= '' then
-          skin.opacityUseUV1 = opacityUseUV == '1'
-        end
-        addTextureRef(ctx, skin, 'colorTexture', mat:getField('baseColorMap', skinLayer))
-        addTextureRef(ctx, skin, 'opacityTexture', mat:getField('opacityMap', skinLayer))
-        if skin.colorTexture then
-          def.skinOverlay = skin
-        end
-      end
-    end
-  else
-    addMaterialTexture(ctx, def, mat, 'normalTexture', 'normalMap', 0)
-    def.roughnessFactor = tonumber(firstStageField(mat, 'roughnessFactor'))
-    if not painted then
-      addMaterialTexture(ctx, def, mat, 'baseColorTexture', 'colorMap', mat:getField('normalMap', 2) ~= '' and 1 or 0)
-    end
-  end
-
   if painted then
     def.paint = buildPaintDef(ctx, mat, substrateLayer)
-    if not def.baseColorTexture then
-      addMaterialTexture(ctx, def, mat, 'baseColorTexture', 'baseColorMap', substrateLayer, 'diffuseMapUseUV')
-    end
   end
 
   local blendOp = mat:getField('translucentBlendOp', 0)
@@ -539,7 +513,6 @@ local function buildMaterialDef(ctx, name, mat)
   def.zWrite = flag(mat, 'translucentZWrite', 0)
   def.alphaTest = flag(mat, 'alphaTest', 0)
   def.alphaRef = number(mat, 'alphaRef', 0) or 0
-  def.opacityFactor = number(mat, 'opacityFactor', substrateLayer) or tonumber(firstStageField(mat, 'opacityFactor'))
   def.doubleSided = flag(mat, 'doubleSided', 0)
   return def
 end
@@ -605,9 +578,6 @@ local function fallbackMaterialDef(name)
     alphaRef = 0,
     doubleSided = false,
     layers = {{baseColorFactor = {1, 1, 1, 1}, metallicFactor = 0, roughnessFactor = 0.5, opacityFactor = 1}},
-    baseColorFactor = {1, 1, 1, 1},
-    metallicFactor = 0,
-    roughnessFactor = 0.5,
   }
 end
 
@@ -694,7 +664,7 @@ end
 M.build = build
 M.appendTextureBlob = appendTextureBlob
 M.buildPaints = buildPaints
-M.paintsChanged = paintsChanged
+M.vehiclePaintsChanged = vehiclePaintsChanged
 M.getActiveSkinName = getActiveSkinName
 M.readTextureEntry = readTextureEntry
 M.invalidatePlateTextures = invalidatePlateTextures

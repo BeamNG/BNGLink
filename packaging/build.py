@@ -13,6 +13,7 @@
 
 import argparse
 import importlib.util
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,33 @@ TARGETS = {
     'blender': root_dir / 'blender' / 'package_addon.py',
     'ue5': root_dir / 'ue5' / 'package_plugin.py',
 }
+
+
+def stamp_text(path, pattern, replacement):
+    text = Path(path).read_text(encoding='utf-8')
+    text, hits = re.subn(pattern, replacement, text, count=1)
+    if hits != 1:
+        raise SystemExit(f'{path}: could not find version pattern {pattern!r} to stamp')
+    return text
+
+
+def stamp_settings(path, version):
+    return stamp_text(path, r"VERSION = '[^']*'", f"VERSION = '{version}'")
+
+
+def parse_version(version, target):
+    numbers = re.match(r'(\d+)(?:\.(\d+))?(?:\.(\d+))?', version)
+    if numbers is None:
+        raise SystemExit(f'cannot stamp version {version!r} into {target}: expected a leading X.Y.Z number')
+    return tuple(int(p) for p in numbers.groups() if p is not None)
+
+
+def run_packager_cli(description, version_help, build_fn):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument('--version', help=version_help)
+    parser.add_argument('--out', help='Output directory (default: current folder)')
+    args = parser.parse_args()
+    build_fn(version=args.version, out_dir=args.out)
 
 
 def load_builder(path):

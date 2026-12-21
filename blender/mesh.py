@@ -4,6 +4,8 @@ import math
 import bpy
 import numpy as np
 
+import bnglink
+
 SMOOTH_BY_ANGLE = math.radians(30)
 _smooth_by_angle_group = None
 
@@ -45,11 +47,27 @@ def add_smooth_by_angle_modifier(obj):
     _set_smooth_angle(mod)
 
 
-def position_view(mesh_data):
+def position_view(mesh_data, cached_ptr=0, cached_view=None):
     count = len(mesh_data.vertices)
-    ptr = mesh_data.attributes['position'].data[0].as_pointer()
+    if count == 0:
+        return 0, np.empty((0, 3), dtype=np.float32)
+    attr = mesh_data.attributes.get('position')
+    if attr is None or len(attr.data) != count:
+        return 0, None
+    ptr = attr.data[0].as_pointer()
+    if not ptr:
+        return 0, None
+    if ptr == cached_ptr and cached_view is not None and len(cached_view) == count:
+        return ptr, cached_view
     buf = (ctypes.c_float * (count * 3)).from_address(ptr)
-    return np.ctypeslib.as_array(buf).reshape(count, 3)
+    return ptr, np.ctypeslib.as_array(buf).reshape(count, 3)
+
+
+def set_indices(mesh_data, faces):
+    flat = faces.ravel()
+    if len(mesh_data.loops) != len(flat):
+        return
+    mesh_data.loops.foreach_set('vertex_index', flat)
 
 
 def refresh_mesh(mesh_data, obj):
@@ -81,16 +99,14 @@ def clear_vehicle_meshes(state):
 
 def assign_face_materials(mesh, material_indices, switch_ids, materials):
     # One slot per (material, switch) pair.
-    # The pair is packed into one key to keep the unique 1-D array (faster than np.unique(axis=0) over all faces).
     # Slot order is arbitrary as long as the material list and the per-face indices agree.
-    keys = (np.asarray(material_indices, dtype=np.int64) << 32) | (np.asarray(switch_ids, dtype=np.int64) + 1)
-    pairs, slots = np.unique(keys, return_inverse=True)
+    pairs, slots = np.unique(bnglink.pack_section_keys(material_indices, switch_ids), return_inverse=True)
     mesh.polygons.foreach_set('material_index', slots.astype(np.int32))
 
     switch_slots = {}
     for slot, pair in enumerate(pairs):
-        mesh.materials.append(materials[pair >> 32])
-        switch_id = int(pair & 0xFFFFFFFF) - 1
+        material_id, switch_id = bnglink.unpack_section_key(pair)
+        mesh.materials.append(materials[material_id])
         if switch_id >= 0:
             switch_slots.setdefault(switch_id, []).append(slot)
     return switch_slots

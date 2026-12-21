@@ -1,8 +1,5 @@
 import numpy as np
 import unreal
-from numba import njit, prange
-
-from bnglink import quat_rotation
 
 BNG_SCALE = 100.0
 
@@ -19,6 +16,10 @@ PROP_AXIS_CORRECTION = np.array((
     (1.0, 0.0, 0.0),
 ), dtype=np.float64)
 
+_PROP_AXIS_4D = np.eye(4, dtype=np.float64)
+_PROP_AXIS_4D[:3, :3] = PROP_AXIS_CORRECTION
+UE_PROP_RIGHT = BNG_TO_UE_4D @ _PROP_AXIS_4D
+
 
 def _permute_scale(value, axes, signs):
     v = np.asarray(value, dtype=np.float64)
@@ -30,29 +31,21 @@ def bng_to_unreal(value):
     return _permute_scale(value, (1, 0, 2), (1.0, 1.0, 1.0))
 
 
-@njit(fastmath=True, cache=True)
 def nodes_to_unreal(node_pos, out):
     # Same mapping as bng_to_unreal
-    for i in range(node_pos.shape[0]):
-        out[i, 0] = node_pos[i, 1] * BNG_SCALE
-        out[i, 1] = node_pos[i, 0] * BNG_SCALE
-        out[i, 2] = node_pos[i, 2] * BNG_SCALE
+    if out is node_pos:
+        node_pos = node_pos.copy()
+    np.multiply(node_pos[:, 1], BNG_SCALE, out=out[:, 0])
+    np.multiply(node_pos[:, 0], BNG_SCALE, out=out[:, 1])
+    np.multiply(node_pos[:, 2], BNG_SCALE, out=out[:, 2])
 
 
-@njit(parallel=True, fastmath=True, cache=True)
-def skin_to_vehicle_space(skin_pos, source, q, t, out):
-    # out[i] = R^T (bng_to_unreal(skin vertex source[i]) - t),
-    # (q, t) being the vehicle frame in Unreal axes, deform_skin writes (x, z, -y)
-    r = np.empty((3, 3))
-    quat_rotation(q, r)
-    for i in prange(source.shape[0]):
-        s = source[i]
-        x = -skin_pos[s, 2] * BNG_SCALE - t[0]
-        y = skin_pos[s, 0] * BNG_SCALE - t[1]
-        z = skin_pos[s, 1] * BNG_SCALE - t[2]
-        out[i, 0] = r[0, 0] * x + r[1, 0] * y + r[2, 0] * z
-        out[i, 1] = r[0, 1] * x + r[1, 1] * y + r[2, 1] * z
-        out[i, 2] = r[0, 2] * x + r[1, 2] * y + r[2, 2] * z
+def _convert_tangents(value, dir_fn):
+    source = np.asarray(value, dtype=np.float64)
+    result = np.empty_like(source)
+    result[..., :3] = dir_fn(source[..., :3])
+    result[..., 3] = -source[..., 3]
+    return result
 
 
 def directions_bng_to_unreal(value):
@@ -60,11 +53,21 @@ def directions_bng_to_unreal(value):
 
 
 def tangents_bng_to_unreal(value):
-    source = np.asarray(value, dtype=np.float64)
-    result = np.empty_like(source)
-    result[..., :3] = directions_bng_to_unreal(source[..., :3])
-    result[..., 3] = -source[..., 3]
-    return result
+    return _convert_tangents(value, directions_bng_to_unreal)
+
+
+def skin_points_to_unreal(value):
+    # Skin axes (x, z, -y) to UE5 (y, x, z) in cm.
+    return _permute_scale(value, (2, 0, 1), (-1.0, 1.0, 1.0))
+
+
+def skin_directions_to_unreal(value):
+    # Skin axes (x, z, -y) to UE5 (y, x, z) unit directions.
+    return np.asarray(value, dtype=np.float64)[..., (2, 0, 1)] * (-1.0, 1.0, 1.0)
+
+
+def skin_tangents_to_unreal(value):
+    return _convert_tangents(value, skin_directions_to_unreal)
 
 
 def relative_location_to_unreal(origin, reference):
@@ -73,6 +76,12 @@ def relative_location_to_unreal(origin, reference):
         float((origin[0] - reference[0]) * BNG_SCALE),
         float((origin[2] - reference[2]) * BNG_SCALE),
     )
+
+
+def bng_quat_to_unreal(quat):
+    # Maps BeamNG (+Y fwd, +X right, +Z up) onto UE5 (+X fwd, +Y right, +Z up) and conjugates the quaternion
+    qx, qy, qz, qw = quat
+    return unreal.Quat(-qy, -qx, -qz, qw)
 
 
 def mat12_to_matrix(m12):
@@ -89,18 +98,24 @@ def prop_offset(bind_m12, live_init_m12):
     return mat12_to_matrix(bind_m12) @ np.linalg.inv(mat12_to_matrix(live_init_m12))
 
 
-def prop_matrices_batch(prop_mats, offsets):
-    # Live Matrix12 rows as (P, 4, 4) matrices with the per-prop offset applied in one matmul
-    count = prop_mats.shape[0]
+def prop_scratch(count):
     live = np.zeros((count, 4, 4), dtype=np.float64)
-    live[:, :3, :] = prop_mats.reshape(count, 3, 4)
     live[:, 3, 3] = 1.0
-    return offsets @ live
+    tmp = np.empty((count, 4, 4), dtype=np.float64)
+    out = np.empty((count, 4, 4), dtype=np.float64)
+    return live, tmp, out
 
 
-def ue_prop_matrices(prop_mats, offsets):
-    # Live prop matrices in Unreal axes and units, with the prop mesh axis correction
-    ue = BNG_TO_UE_4D @ prop_matrices_batch(prop_mats, offsets) @ BNG_TO_UE_4D
-    ue[:, :3, :3] = ue[:, :3, :3] @ PROP_AXIS_CORRECTION
-    ue[:, :3, 3] *= BNG_SCALE
-    return ue
+def ue_prop_matrices(prop_mats, ue_offsets, scratch=None):
+    # Live prop matrices in Unreal axes and units, with the prop mesh axis correction.
+    # ue_offsets is pre-multiplied on the left by BNG_TO_UE_4D.
+    count = prop_mats.shape[0]
+    if scratch is None:
+        live, tmp, out = prop_scratch(count)
+    else:
+        live, tmp, out = scratch
+    live[:, :3, :] = prop_mats.reshape(count, 3, 4)
+    np.matmul(ue_offsets, live, out=tmp)
+    np.matmul(tmp, UE_PROP_RIGHT, out=out)
+    out[:, :3, 3] *= BNG_SCALE
+    return out

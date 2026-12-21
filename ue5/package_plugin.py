@@ -1,6 +1,5 @@
-import argparse
 import json
-import re
+import sys
 import zipfile
 from pathlib import Path
 
@@ -13,14 +12,14 @@ ue5_dir = Path(__file__).resolve().parent
 root_dir = ue5_dir.parent
 plugin_dir = ue5_dir / 'UnrealPlugin' / PLUGIN_NAME
 uplugin_path = plugin_dir / f'{PLUGIN_NAME}.uplugin'
+sys.path.insert(0, str(root_dir / 'packaging'))
+from build import parse_version, run_packager_cli, stamp_settings
 
 
 def stamped_uplugin(version):
     descriptor = json.loads(uplugin_path.read_text(encoding='utf-8'))
-    numbers = re.match(r'(\d+)(?:\.(\d+))?(?:\.(\d+))?', version)
-    if numbers is None:
-        raise SystemExit(f'cannot stamp version {version!r} into the .uplugin: expected a leading X.Y.Z number')
-    major, minor, patch = (int(p) if p else 0 for p in numbers.groups())
+    parts = parse_version(version, 'the .uplugin')
+    major, minor, patch = (parts[i] if i < len(parts) else 0 for i in range(3))
     # UE shows VersionName; the integer Version only needs to grow per release
     descriptor['Version'] = major * 10000 + minor * 100 + patch
     descriptor['VersionName'] = version
@@ -51,19 +50,17 @@ def build(version=None, out_dir=None):
             arcname = Path(PLUGIN_NAME) / relative_path
             if version and relative_path == Path(f'{PLUGIN_NAME}.uplugin'):
                 archive.writestr(arcname.as_posix(), stamped_uplugin(version))
+            elif version and relative_path == python_dir / 'bnglink' / 'settings.py':
+                archive.writestr(arcname.as_posix(), stamp_settings(path, version))
             else:
                 archive.write(path, arcname)
     print(f'Wrote {out}' + (f' (v{version})' if version else ''))
     return out
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Package the BngLinkBridge Unreal plugin zip.')
-    parser.add_argument('--version', help='Version stamped into the .uplugin descriptor (default: value in the source file)')
-    parser.add_argument('--out', help='Output directory (default: current folder)')
-    args = parser.parse_args()
-    build(version=args.version, out_dir=args.out)
-
-
 if __name__ == '__main__':
-    main()
+    run_packager_cli(
+        'Package the BngLinkBridge Unreal plugin zip.',
+        'Version stamped into the .uplugin descriptor (default: value in the source file)',
+        build,
+    )

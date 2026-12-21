@@ -5,14 +5,17 @@ import unreal
 
 import bnglink
 import body_mesh
-import gpu_skin
 import materials
 import mesh
 import textures
 import transforms
 
-# Vehicle-space vertex moves below this, in cm, are not uploaded
+# Vertex moves below this, in cm, are not uploaded
 MOVEMENT_EPSILON = 0.01
+
+# Stage timings and cache counters for one build, accumulated in build_meshes and reported to the output log
+BUILD_STATS_KEYS = ('textures', 'materials', 'meshes', 'tex_total', 'tex_new',
+                    'mat_cached', 'mat_on_disk', 'mat_new')
 
 world_origin = None
 
@@ -25,10 +28,13 @@ def empty_vehicle_state(root):
         'body': None,
         'prop_handle': None,
         'prop_offsets': np.empty((0, 4, 4), dtype=np.float64),
+        'prop_scratch': None,
         'texture_assets': [],
+        'texture_uses': [],
         'material_assets': [],
         'base_materials': [],
         'paint_params': [],
+        'paints': [],
         'material_state': bnglink.MaterialState(),
         'switch_materials': {},
         'active_switch_materials': {},
@@ -57,11 +63,16 @@ def get_world_empty():
 
 
 def get_vehicle_state(vehicle_states, vehicle_id):
-    if vehicle_id not in vehicle_states:
+    state = vehicle_states.get(vehicle_id)
+    if state is None or not unreal.SystemLibrary.is_valid(state['root']):
         root = mesh.spawn_actor(f'BeamNGVehicle_{vehicle_id}')
         mesh.attach_to_parent(root, get_world_empty())
-        vehicle_states[vehicle_id] = empty_vehicle_state(root)
-    return vehicle_states[vehicle_id]
+        if state is None:
+            state = empty_vehicle_state(root)
+            vehicle_states[vehicle_id] = state
+        else:
+            state['root'] = root
+    return state
 
 
 def remove_vehicle(vehicle_states, vehicle_id):
@@ -73,20 +84,23 @@ def remove_vehicle(vehicle_states, vehicle_id):
     if state['prop_handle'] is not None:
         unreal.BngLinkBridge.unregister_prop_group(state['prop_handle'])
     mesh.clear_vehicle_meshes(state)
-    mesh.actor_subsystem().destroy_actor(state['root'])
+    mesh.destroy_actor(state['root'])
     if not vehicle_states:
         world_origin = None
 
 
 def reset_vehicles(vehicle_states):
+    global world_origin
     for vehicle_id in list(vehicle_states):
         remove_vehicle(vehicle_states, vehicle_id)
+    world_origin = None
 
 
-def spawn_body(state, parts, node_count, material_defs, unreal_materials, geometry_key):
+def spawn_body(state, parts, init_nodes, material_defs, unreal_materials, geometry_key):
+    node_count = len(init_nodes)
     actor = mesh.spawn_actor('Body')
     actor.set_actor_enable_collision(False)
-    template = body_mesh.build_body(parts, geometry_key)
+    template = body_mesh.build_body(parts, geometry_key, init_nodes)
     section_counts = [section['num_triangles'] for section in template['sections']]
     material_ids = np.repeat(
         [section['material_id'] for section in template['sections']], section_counts)
@@ -104,29 +118,20 @@ def spawn_body(state, parts, node_count, material_defs, unreal_materials, geomet
         variant_faces=variant_faces,
         variant_hidden_faces=variant_hidden_faces,
     )
-    triangles = body['indices'].reshape(-1, 3)
-    source = body['base_indices'].reshape(-1, 3)
-    triangles[variant_hidden_faces] = source[variant_hidden_faces, :1]
+    if np.any(variant_hidden_faces):
+        _update_body_indices(body, update_component=False)
     component = body_mesh.create_component(actor, body, unreal_materials)
+    skin_vertices = body['skin_vertices']
+    if not component.bind_skin(node_count, skin_vertices.ctypes.data, len(skin_vertices)):
+        raise RuntimeError('BngVehicleMeshComponent.bind_skin failed')
     mesh.attach_to_parent(actor, state['root'])
     section_keys = [(section['material_id'], section['switch_id']) for section in body['sections']]
     register_material_sections(state, component, section_keys)
     state['actors'].append(actor)
     state['body'] = {
         'component': component,
-        'skin': body['skin'],
-        'source': body['source'],
-        'rest_positions': body['positions'],
-        'normals': body['normals'],
-        'tangents': body['tangents'],
-        'bind_deform': np.empty((body['skin_vertex_count'], 3), dtype=np.float32),
-        'bind_positions': np.empty_like(body['positions']),
         'nodes': np.empty((node_count, 3), dtype=np.float32),
-        'vehicle_nodes': np.empty((node_count, 3), dtype=np.float32),
         'uploaded_nodes': np.full((node_count, 3), np.inf, dtype=np.float32),
-        'vehicle_ref': None,
-        'vehicle_q': np.array((1.0, 0.0, 0.0, 0.0)),
-        'vehicle_t': np.zeros(3),
         'indices': body['indices'],
         'base_indices': body['base_indices'],
         'face_node_index': body['face_node_index'],
@@ -143,8 +148,10 @@ def setup_props(state):
         state['prop_handle'] = None
     if not props:
         state['prop_offsets'] = np.empty((0, 4, 4), dtype=np.float64)
+        state['prop_scratch'] = None
         return
-    state['prop_offsets'] = np.stack([prop['offset'] for prop in props])
+    state['prop_offsets'] = transforms.BNG_TO_UE_4D @ np.stack([prop['offset'] for prop in props])
+    state['prop_scratch'] = transforms.prop_scratch(len(props))
     state['prop_handle'] = unreal.BngLinkBridge.register_prop_group(
         [prop['actor'].root_component for prop in props])
 
@@ -169,23 +176,34 @@ def spawn_prop(state, prop, unreal_materials):
 
 
 def build_meshes(init, vehicle_states, tex_dir, refresh_textures=True, persistent=False):
+    stats = dict.fromkeys(BUILD_STATS_KEYS, 0)
+    build_start = start = time.perf_counter()
     state = get_vehicle_state(vehicle_states, init['vehicle_id'])
     state['lifecycle'] = 'preparing'
     mesh.clear_vehicle_meshes(state)
 
-    texture_assets = textures.import_textures(
-        init['vehicle_id'], init['textures'], init['materials'], tex_dir,
-        refresh=refresh_textures, save=persistent)
+    roles = textures.texture_roles(init['materials'])
+    if persistent:
+        # Takes need saved texture assets in the sequence
+        texture_assets = textures.import_textures(
+            init['vehicle_id'], init['textures'], roles, tex_dir, refresh=refresh_textures, stats=stats)
+    else:
+        texture_assets = textures.create_textures(init['textures'], roles, stats)
+        # Live parameterized masters need saved placeholder defaults
+        materials.set_dummy_textures(textures.get_dummy_textures(tex_dir))
+    start = bnglink.lap(stats, 'textures', start)
     state['texture_assets'] = texture_assets
     material_results = [
-        materials.create_material(
-            material_def, init['paints'], texture_assets, persistent=persistent)
+        materials.create_material(material_def, init['paints'], texture_assets, stats, persistent)
         for material_def in init['materials']
     ]
-    unreal_materials = [material for material, _, _ in material_results]
-    state['material_assets'] = [parent for _, _, parent in material_results]
+    start = bnglink.lap(stats, 'materials', start)
+    unreal_materials = [material for material, _, _, _ in material_results]
     state['base_materials'] = unreal_materials
-    state['paint_params'] = [] if persistent else [(instance, params) for instance, params, _ in material_results]
+    state['paint_params'] = [params for _, params, _, _ in material_results]
+    state['material_assets'] = [parent for _, _, parent, _ in material_results]
+    state['texture_uses'] = [uses for _, _, _, uses in material_results]
+    state['paints'] = init['paints']
     state['material_state'] = bnglink.MaterialState()
     state['switch_materials'] = {}
     state['active_switch_materials'] = {}
@@ -196,22 +214,34 @@ def build_meshes(init, vehicle_states, tex_dir, refresh_textures=True, persisten
     state['damage_revision'] = -1
 
     spawn_body(
-        state, init['parts'], len(init['node_ids']), init['materials'],
+        state, init['parts'], init['init_nodes'], init['materials'],
         unreal_materials, init['geometry_key'])
     for prop in init['props']:
         spawn_prop(state, prop, unreal_materials)
     setup_props(state)
+    bnglink.lap(stats, 'meshes', start)
     state['lifecycle'] = 'ready'
 
     print(
         f'BNGLink Unreal: Vehicle content built: {len(init["parts"])} parts, '
         f'{len(state["props"])} props, {len(unreal_materials)} materials'
     )
+    print(
+        f'BNGLink Unreal: load timing vehicle {init["vehicle_id"]}: '
+        f'textures {stats["textures"]:.2f}s ({stats["tex_new"]}/{stats["tex_total"]} new), '
+        f'materials {stats["materials"]:.2f}s ({stats["mat_cached"]} cached, '
+        f'{stats["mat_on_disk"]} loaded from disk, {stats["mat_new"]} new), '
+        f'meshes {stats["meshes"]:.2f}s, total {time.perf_counter() - build_start:.2f}s'
+    )
 
 
 def update_paint(state, paints):
-    for material, params in state['paint_params']:
+    state['paints'] = paints
+    for material, params in zip(state['base_materials'], state['paint_params']):
         materials.apply_paints(material, params, paints)
+    # Switch instances are not base materials; their key holds the material id whose params apply
+    for (_, material_id), material in state['switch_materials'].items():
+        materials.apply_paints(material, state['paint_params'][material_id], paints)
 
 
 def _update_body_indices(body, update_component=True):
@@ -228,17 +258,26 @@ def _update_body_indices(body, update_component=True):
 def _apply_material_switch(state, switch_id):
     material_id, emissive_scale = state['material_state'].resolve(switch_id)
     if material_id is None or material_id < 0:
-        state['active_switch_materials'].pop(switch_id, None)
+        previous_id = state['active_switch_materials'].pop(switch_id, None)
+        if previous_id is not None:
+            previous_mat = state['switch_materials'].get((switch_id, previous_id))
+            if previous_mat is not None:
+                previous_mat.set_scalar_parameter_value(materials.EMISSIVE_SCALE_PARAMETER, 0.0)
         for component, section_index in state['switch_targets'].get(switch_id, []):
             base_material_id = state['material_sections'][component][section_index][0]
+            # Avoid FPrimitiveSceneProxy rebuild when the active MID already shares the base material
+            if previous_id == base_material_id:
+                continue
             component.set_material(section_index, state['base_materials'][base_material_id])
         return
 
     key = (switch_id, material_id)
     material = state['switch_materials'].get(key)
     if material is None:
-        material = materials.create_dynamic_instance(state['material_assets'][material_id])
-        state['switch_materials'][key] = material
+        # A switch instance comes from the shared master, so it needs the vehicle's textures and live paint too
+        material = state['switch_materials'][key] = materials.create_instance(
+            state['material_assets'][material_id], state['texture_uses'][material_id],
+            state['texture_assets'], state['paint_params'][material_id], state['paints'])
     material.set_scalar_parameter_value(materials.EMISSIVE_SCALE_PARAMETER, emissive_scale)
     if state['active_switch_materials'].get(switch_id) == material_id:
         return
@@ -248,13 +287,8 @@ def _apply_material_switch(state, switch_id):
 
 
 def update_materials(state, switches):
-    changed = state['material_state'].update(switches)
-    for switch_id in changed:
+    for switch_id in state['material_state'].update(switches):
         _apply_material_switch(state, switch_id)
-    body = state['body']
-    if state['material_state'].update_hidden_variants(
-            body['variant_faces'], body['variant_hidden_faces'], changed):
-        _update_body_indices(body)
 
 
 def apply_damage(state, sync, update_component=True):
@@ -289,43 +323,15 @@ def apply_damage(state, sync, update_component=True):
     return faces_changed or variants_changed
 
 
-def _bind_body(body, sync, decoder, q, t):
-    decoder.deform_body(sync['node_raw'], body['skin'], body['bind_deform'])
-    transforms.skin_to_vehicle_space(body['bind_deform'], body['source'], q, t, body['bind_positions'])
-    bnglink.fit_vehicle_frame(body['rest_positions'], body['bind_positions'], q, t)
-    body['vehicle_ref'] = body['nodes'].copy()
-    bnglink.to_vehicle_space(body['vehicle_ref'], q, t, body['vehicle_ref'])
-    skin_vertices = gpu_skin.build_skin_vertices(
-        body['skin'], body['source'], body['normals'], body['tangents'], body['vehicle_ref'])
-    if not body['component'].bind_skin(len(body['vehicle_ref']), skin_vertices.ctypes.data, len(skin_vertices)):
-        raise RuntimeError('BngVehicleMeshComponent.bind_skin failed')
-
-
-def apply_body(state, sync, decoder, stats=None, update_component=True):
+def apply_body(state, sync, stats=None):
     body = state['body']
-    q = body['vehicle_q']
-    t = body['vehicle_t']
-    start = time.perf_counter()
+    start = time.perf_counter() if stats is not None else 0.0
     nodes = body['nodes']
     transforms.nodes_to_unreal(sync['node_raw'], nodes)
-    if body['vehicle_ref'] is None:
-        _bind_body(body, sync, decoder, q, t)
-    else:
-        bnglink.fit_vehicle_frame(body['vehicle_ref'], nodes, q, t)
-    start = bnglink.lap(stats, 'vehicle_frame', start)
 
-    vehicle_nodes = body['vehicle_nodes']
-    bnglink.to_vehicle_space(nodes, q, t, vehicle_nodes)
-    if not update_component:
-        return
-
-    changed = bnglink.positions_changed(vehicle_nodes, body['uploaded_nodes'], MOVEMENT_EPSILON)
-    body['component'].update_mesh(
-        unreal.Quat(q[1], q[2], q[3], q[0]),
-        unreal.Vector(t[0], t[1], t[2]),
-        vehicle_nodes.ctypes.data if changed else 0,
-        len(vehicle_nodes),
-    )
+    changed = bnglink.positions_changed(nodes, body['uploaded_nodes'], MOVEMENT_EPSILON)
+    if changed:
+        body['component'].update_mesh(nodes.ctypes.data, len(nodes))
     bnglink.lap(stats, 'upload', start)
     if stats is not None:
         stats['uploads'] += changed
@@ -345,6 +351,7 @@ def apply_transforms(state, sync, reference_origin=None):
     )
 
     if state['prop_handle'] is not None:
-        ue_mats = transforms.ue_prop_matrices(sync['prop_mats'], state['prop_offsets'])
+        ue_mats = transforms.ue_prop_matrices(
+            sync['prop_mats'], state['prop_offsets'], state['prop_scratch'])
         unreal.BngLinkBridge.apply_prop_transforms(
             state['prop_handle'], ue_mats.ctypes.data, ue_mats.shape[0])

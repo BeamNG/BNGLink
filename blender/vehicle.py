@@ -3,7 +3,7 @@ import time
 
 import bpy
 import numpy as np
-from mathutils import Matrix, Quaternion
+from mathutils import Matrix
 
 import bnglink
 import materials
@@ -11,15 +11,19 @@ import mesh
 import textures
 import transforms
 
-# Max node drift in meters the body may accumulate before its mesh is re-uploaded
-# 0 re-uploads every frame
-RIGID_TOLERANCE = 0.0005
 ROOT_ROTATION = Matrix.Rotation(math.pi / 2, 4, 'X')
-IDENTITY = Matrix.Identity(4)
+ROOT_QUAT = ROOT_ROTATION.to_quaternion()
 
 world_origin = None
 # Mesh data per (geometry key, mesh name), copied when the same vehicle geometry is spawned again
 mesh_templates = {}
+
+
+def clear_mesh_templates():
+    for template in mesh_templates.values():
+        if template.users == 0:
+            bpy.data.meshes.remove(template)
+    mesh_templates.clear()
 
 
 def empty_vehicle_state(root):
@@ -35,12 +39,10 @@ def empty_vehicle_state(root):
         'switch_targets': {},
         'switch_base_materials': {},
         'paint_nodes': [],
-        'merged_skin': None,
-        'rigid': None,
+        'skin_plan': None,
         'broken_beams': set(),
         'hidden_props': set(),
         'damage_revision': -1,
-        'vehicle_matrix': Matrix.Identity(4),
         'lifecycle': 'idle',
     }
 
@@ -66,8 +68,11 @@ def remove_vehicle(vehicle_states, vehicle_id):
 
 
 def reset_vehicles(vehicle_states):
+    global world_origin
     for vehicle_id in list(vehicle_states):
         remove_vehicle(vehicle_states, vehicle_id)
+    clear_mesh_templates()
+    world_origin = None
 
 
 def _spawn_mesh(state, entry, bpy_materials, geometry_key):
@@ -108,31 +113,48 @@ def merge_parts(parts):
     fields = {field: [] for field in bnglink.SKIN_FIELDS}
     vertices = []
     normals = []
-    tangents = []
     offset = 0
     for part in parts:
         source = part['faces'].reshape(-1)
-        count = len(source)
-        vertices.append(part['verts'][source])
-        normals.append(part['normals'][source])
-        tangents.append(part['tangents'][source])
-        faces.append(np.arange(offset, offset + count, dtype=np.int32).reshape(-1, 3))
+        vertex_corners, indices = bnglink.unique_corners(source, part['uvs'], part['uvs2'])
+        unique_src = source[vertex_corners]
+        vertices.append(part['verts'][unique_src])
+        normals.append(part['normals'][unique_src])
+        faces.append(indices.astype(np.int32).reshape(-1, 3) + offset)
         for field in fields:
-            fields[field].append(part[field][source])
-        offset += count
+            fields[field].append(part[field][unique_src])
+        offset += len(unique_src)
 
     entry = {
         'name': 'Body',
         'verts': np.concatenate(vertices),
         'faces': np.concatenate(faces),
         'normals': np.concatenate(normals),
-        'tangents': np.concatenate(tangents),
         'uvs': _concat_part_field(parts, 'uvs'),
         'uvs2': _concat_part_field(parts, 'uvs2'),
         'material_ids': _concat_part_field(parts, 'material_ids'),
         'switch_ids': _concat_part_field(parts, 'switch_ids'),
     }
     return entry, {field: np.concatenate(values) for field, values in fields.items()}
+
+
+def _reorder_body(entry, skin_plan):
+    perm = skin_plan['perm']
+    if len(perm) == 0:
+        return
+    inv_perm = skin_plan['inv_perm']
+    entry['verts'] = np.ascontiguousarray(entry['verts'][perm])
+    entry['normals'] = np.ascontiguousarray(entry['normals'][perm])
+    entry['faces'] = np.ascontiguousarray(inv_perm[entry['faces']], dtype=np.int32)
+
+
+def _update_body_indices(body):
+    hidden = body['hidden_faces'] | body['variant_hidden_faces']
+    active = body['active_faces']
+    base = body['base_faces']
+    active[:] = base
+    active[hidden] = base[hidden, :1]
+    mesh.set_indices(body['mesh'], active)
 
 
 def spawn_body(state, entry, material_defs, bpy_materials, geometry_key, face_node_index):
@@ -142,52 +164,39 @@ def spawn_body(state, entry, material_defs, bpy_materials, geometry_key, face_no
     variant_hidden_faces = np.zeros(len(entry['faces']), dtype=bool)
     state['material_state'].update_hidden_variants(
         variant_faces, variant_hidden_faces)
-    positions = mesh.position_view(obj.data)
-    triangles = positions.reshape(-1, 3, 3)
-    triangles[variant_hidden_faces, 1:] = triangles[variant_hidden_faces, :1]
-    mesh.refresh_mesh(obj.data, obj)
-    return {
+    base_faces = np.ascontiguousarray(entry['faces'], dtype=np.int32)
+    positions_ptr, positions = mesh.position_view(obj.data)
+    if positions is None:
+        positions = np.array(entry['verts'], dtype=np.float32)
+    body = {
         'obj': obj,
         'mesh': obj.data,
+        'positions_ptr': positions_ptr,
         'positions': positions,
-        'moved': False,
+        'last_nodes': None,
+        'base_faces': base_faces,
+        'active_faces': base_faces.copy(),
         'face_node_index': face_node_index,
         'hidden_faces': np.zeros(len(entry['faces']), dtype=bool),
         'variant_faces': variant_faces,
         'variant_hidden_faces': variant_hidden_faces,
         'damage_dirty': False,
     }
+    if np.any(variant_hidden_faces):
+        _update_body_indices(body)
+    mesh.refresh_mesh(obj.data, obj)
+    return body
 
 
-def build_rigid_state(skin, vertex_count, node_count):
-    # The body is classified as one unit: it is a single mesh, so re-uploading any of it costs all of it
-    node_idx, node_start = bnglink.part_node_sets(skin, [(0, vertex_count)])
-    return {
-        'ready': False,
-        'nodes': np.empty((node_count, 3)),
-        'vehicle_ref': np.empty((node_count, 3)),
-        'vehicle_q': np.array((1.0, 0.0, 0.0, 0.0)),
-        'vehicle_t': np.zeros(3),
-        'node_idx': node_idx,
-        'node_start': node_start,
-        'ref_nodes': np.empty((len(node_idx), 3)),
-        'body_q': np.zeros((1, 4)),
-        'body_t': np.zeros((1, 3)),
-        'mode': np.empty(1, dtype=np.int8),
-        'xform': np.empty((3, 4)),
-    }
+def _prepare_body(parts, node_count):
+    body_entry, merged_skin = merge_parts(parts)
+    skin_plan = bnglink.prepare_skin(merged_skin, node_count)
+    _reorder_body(body_entry, skin_plan)
+    return body_entry, skin_plan
 
 
-def reset_rigid(rigid, node_raw):
-    # The current frame becomes the vehicle-space reference, the body is re-uploaded
-    bnglink.nodes_to_skin_axes(node_raw, rigid['vehicle_ref'])
-    rigid['ref_nodes'][:] = rigid['vehicle_ref'][rigid['node_idx']]
-    rigid['vehicle_q'][:] = (1.0, 0.0, 0.0, 0.0)
-    rigid['vehicle_t'][:] = 0.0
-    rigid['body_q'][:] = (1.0, 0.0, 0.0, 0.0)
-    rigid['body_t'][:] = 0.0
-    rigid['mode'][:] = bnglink.RIGID_RESKIN
-    rigid['ready'] = bool(np.any(node_raw))
+def _prepare_face_node_index(parts):
+    return bnglink.build_face_node_index(bnglink.face_locator_nodes(parts))
 
 
 def build_meshes(init, vehicle_states, tex_dir):
@@ -195,40 +204,60 @@ def build_meshes(init, vehicle_states, tex_dir):
     state['lifecycle'] = 'preparing'
     mesh.clear_vehicle_meshes(state)
 
-    images = textures.save_textures(init['textures'], tex_dir)
-    state['images'] = images
-    material_results = [materials.create_bpy_material(m, images, init['paints']) for m in init['materials']]
-    bpy_materials = [result[0] for result in material_results]
-    state['materials'] = bpy_materials
-    state['material_state'] = bnglink.MaterialState()
-    state['switch_materials'] = {}
-    state['active_switch_materials'] = {}
-    state['switch_targets'] = {}
-    state['switch_base_materials'] = {}
-    state['paint_nodes'] = [entry for _, entries in material_results for entry in entries]
-
     parts = init['parts']
     geometry_key = init['geometry_key']
-    body_entry, merged_skin = merge_parts(parts) if parts else (None, None)
-    vertex_count = len(body_entry['verts']) if body_entry else 0
-    state['merged_skin'] = merged_skin
-    state['body'] = spawn_body(
-        state, body_entry, init['materials'], bpy_materials, geometry_key,
-        bnglink.build_face_node_index(bnglink.face_locator_nodes(parts))) if parts else None
-    state['rigid'] = build_rigid_state(merged_skin, vertex_count, len(init['node_ids'])) if parts else None
-    state['broken_beams'] = set()
-    state['hidden_props'] = set()
-    state['damage_revision'] = -1
-    state['vehicle_matrix'] = Matrix.Identity(4)
+    node_count = len(init['node_ids'])
+    body_future = None
+    face_future = None
+    if parts:
+        pool = bnglink.get_worker_pool()
+        if pool is not None:
+            body_future = pool.submit(_prepare_body, parts, node_count)
+            face_future = pool.submit(_prepare_face_node_index, parts)
 
-    for prop in init['props']:
-        state['props'].append({
-            'obj': _spawn_mesh(state, prop, bpy_materials, geometry_key),
-            'pid': prop['pid'],
-            'offset': transforms.prop_offset(prop['bind_matrix'], prop['live_init_matrix']),
-        })
+    try:
+        images = textures.save_textures(init['textures'], tex_dir)
+        state['images'] = images
+        material_results = [materials.create_bpy_material(m, images, init['paints']) for m in init['materials']]
+        bpy_materials = [result[0] for result in material_results]
+        state['materials'] = bpy_materials
+        state['material_state'] = bnglink.MaterialState()
+        state['switch_materials'] = {}
+        state['active_switch_materials'] = {}
+        state['switch_targets'] = {}
+        state['switch_base_materials'] = {}
+        state['paint_nodes'] = [entry for _, entries in material_results for entry in entries]
+
+        for prop in init['props']:
+            state['props'].append({
+                'obj': _spawn_mesh(state, prop, bpy_materials, geometry_key),
+                'pid': prop['pid'],
+                'offset': transforms.prop_offset(prop['bind_matrix'], prop['live_init_matrix']),
+            })
+
+        if parts:
+            if body_future is not None:
+                body_entry, skin_plan = body_future.result()
+                face_node_index = face_future.result()
+                body_future = face_future = None
+            else:
+                body_entry, skin_plan = _prepare_body(parts, node_count)
+                face_node_index = _prepare_face_node_index(parts)
+        else:
+            body_entry, skin_plan, face_node_index = None, None, None
+        state['skin_plan'] = skin_plan
+        state['body'] = spawn_body(
+            state, body_entry, init['materials'], bpy_materials, geometry_key, face_node_index) if parts else None
+        state['broken_beams'] = set()
+        state['hidden_props'] = set()
+        state['damage_revision'] = -1
+    finally:
+        for future in (body_future, face_future):
+            if future is not None and not future.cancel():
+                future.exception()
 
     state['root'].rotation_euler = (math.pi / 2, 0, 0)
+    state['root'].rotation_quaternion = ROOT_QUAT
     state['root'].update_tag(refresh={'OBJECT'})
     state['lifecycle'] = 'ready'
 
@@ -286,15 +315,9 @@ def _apply_material_switch(state, switch_id):
 
 def update_materials(state, switches):
     changed = False
-    changed_switches = state['material_state'].update(switches)
-    for switch_id in changed_switches:
+    for switch_id in state['material_state'].update(switches):
         if _apply_material_switch(state, switch_id):
             changed = True
-    body = state['body']
-    if body is not None and state['material_state'].update_hidden_variants(
-            body['variant_faces'], body['variant_hidden_faces'], changed_switches):
-        body['damage_dirty'] = True
-        changed = True
     return changed
 
 
@@ -328,73 +351,80 @@ def apply_damage(state, sync):
         state['hidden_props'] = hidden_props
 
 
-def _rigid_matrix(q, t):
-    matrix = Quaternion(q).to_matrix().to_4x4()
-    matrix.translation = t
-    return matrix
-
-
-def apply_body(state, sync, decoder, stats=None):
-    # stats: optional dict of bench accumulators (seconds for timings, totals for body counts)
-    if state['merged_skin'] is None:
-        return
-    rigid = state['rigid']
+def prepare_body_skin(state, sync):
+    if state['skin_plan'] is None:
+        return None
     body = state['body']
-    start = time.perf_counter()
-    if RIGID_TOLERANCE <= 0.0:
-        rigid['mode'][0] = bnglink.RIGID_RESKIN
-    elif rigid['ready']:
-        bnglink.rigidify(
-            sync['node_raw'], rigid['vehicle_ref'], rigid['vehicle_q'], rigid['vehicle_t'],
-            rigid['nodes'], rigid['node_idx'], rigid['node_start'], rigid['ref_nodes'],
-            rigid['body_q'], rigid['body_t'], RIGID_TOLERANCE, rigid['mode'],
-        )
-    else:
-        reset_rigid(rigid, sync['node_raw'])
-    start = bnglink.lap(stats, 'rigid', start)
-
-    mode = rigid['mode'][0]
-    if body['damage_dirty']:
-        mode = rigid['mode'][0] = bnglink.RIGID_RESKIN
-    if mode == bnglink.RIGID_RESKIN:
-        # The mesh buffer has the merged skin layout, so it doubles as the deform target,
-        # and the deform writes straight into vehicle space
-        bnglink.vehicle_space_xform(rigid['vehicle_q'], rigid['vehicle_t'], rigid['xform'])
-        decoder.deform_body(sync['node_raw'], state['merged_skin'], body['positions'], rigid['xform'])
-        triangles = body['positions'].reshape(-1, 3, 3)
-        triangles[body['hidden_faces'], 1:] = triangles[body['hidden_faces'], :1]
-        triangles[body['variant_hidden_faces'], 1:] = triangles[body['variant_hidden_faces'], :1]
+    nodes = sync['node_raw']
+    dirty = body['damage_dirty']
+    if dirty:
+        _update_body_indices(body)
         body['damage_dirty'] = False
-        start = bnglink.lap(stats, 'skin', start)
-        if body['moved']:
-            body['obj'].matrix_local = IDENTITY
-            body['moved'] = False
-        mesh.refresh_mesh(body['mesh'], body['obj'])
-        start = bnglink.lap(stats, 'mesh', start)
-    elif mode == bnglink.RIGID_MOVED:
-        body['obj'].matrix_local = _rigid_matrix(rigid['body_q'][0], rigid['body_t'][0])
-        body['moved'] = True
+    last_nodes = body['last_nodes']
+    if not dirty and last_nodes is not None and np.array_equal(nodes, last_nodes):
+        return None
+    if last_nodes is None or last_nodes.shape != nodes.shape:
+        body['last_nodes'] = nodes.copy()
+    else:
+        np.copyto(last_nodes, nodes)
+    ptr, positions = mesh.position_view(body['mesh'], body['positions_ptr'], body['positions'])
+    if positions is not None:
+        body['positions_ptr'] = ptr
+        body['positions'] = positions
+    return (state['skin_plan'], nodes, body['positions'])
 
-    state['vehicle_matrix'] = _rigid_matrix(rigid['vehicle_q'], rigid['vehicle_t'])
-    bnglink.lap(stats, 'body_xform', start)
+
+def apply_body_positions(state, positions_buf, stats=None, refresh=True):
+    if state['skin_plan'] is None:
+        return
+    body = state['body']
+    start = time.perf_counter() if stats is not None else 0.0
+    dirty = body['damage_dirty']
+    if dirty:
+        _update_body_indices(body)
+        body['damage_dirty'] = False
+    if positions_buf is None and not dirty:
+        return
+    if positions_buf is not None:
+        ptr, positions = mesh.position_view(body['mesh'], body['positions_ptr'], body['positions'])
+        if positions is not None:
+            body['positions_ptr'] = ptr
+            body['positions'] = positions
+        np.copyto(body['positions'], positions_buf)
+        start = bnglink.lap(stats, 'skin', start)
+    if refresh:
+        mesh.refresh_mesh(body['mesh'], body['obj'])
+        bnglink.lap(stats, 'mesh', start)
+    if stats is not None:
+        stats['bodies'] += 1
+
+
+def apply_body(state, sync, stats=None, refresh=True):
+    # stats: optional dict of bench accumulators (seconds for timings, totals for body counts)
+    start = time.perf_counter() if stats is not None else 0.0
+    job = prepare_body_skin(state, sync)
+    if job is None:
+        return
+    body = state['body']
+    bnglink.deform_skin(*job)
+    start = bnglink.lap(stats, 'skin', start)
+    if refresh:
+        mesh.refresh_mesh(body['mesh'], body['obj'])
+        bnglink.lap(stats, 'mesh', start)
 
     if stats is not None:
         stats['bodies'] += 1
-        stats['moved'] += int(mode == bnglink.RIGID_MOVED)
-        stats['reskinned'] += int(mode == bnglink.RIGID_RESKIN)
 
 
 def apply_transforms(state, sync):
     global world_origin
     if world_origin is None:
         world_origin = sync['origin']
-    location = [pos - ref for pos, ref in zip(sync['origin'], world_origin)]
-    vehicle_matrix = state['vehicle_matrix']
-    state['root'].matrix_local = Matrix.Translation(location) @ ROOT_ROTATION @ vehicle_matrix
+    ox, oy, oz = sync['origin']
+    wx, wy, wz = world_origin
+    state['root'].location = (ox - wx, oy - wy, oz - wz)
     state['root'].update_tag(refresh={'OBJECT'})
-    vehicle_inverse = vehicle_matrix.inverted()
-    for prop_state, mat12 in zip(state['props'], sync['prop_mats']):
-        live_bng = prop_state['offset'] @ transforms.mat12_to_matrix(mat12)
+    for prop_state, mat12 in zip(state['props'], sync['prop_mats'].tolist()):
         prop_obj = prop_state['obj']
-        prop_obj.matrix_local = vehicle_inverse @ transforms.prop_root_local(live_bng)
+        prop_obj.matrix_local = transforms.prop_root_local(prop_state['offset'], mat12)
         prop_obj.update_tag(refresh={'OBJECT'})

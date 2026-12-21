@@ -1,10 +1,19 @@
+import hashlib
 import os
 
 import bpy
 
+import bnglink
+
 TEX_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'bng_textures')
 
 _image_cache = {}
+
+
+def _write_file(item):
+    filepath, data = item
+    with open(filepath, 'wb') as f:
+        f.write(data)
 
 
 def clear_cache(keep_images):
@@ -22,18 +31,36 @@ def clear_cache(keep_images):
 
 def save_textures(textures, out_dir):
     os.makedirs(out_dir, exist_ok=True)
-    images = []
+    images = [None] * len(textures)
+    pending = []
+    seen_keys = {}
     for i, tex in enumerate(textures):
-        image = _image_cache.get(tex['key'])
-        if image is None:
-            ext = '.png' if tex['mime'] == 'image/png' else '.jpg'
-            base = os.path.splitext(tex['name'])[0] if tex['name'] else f'texture_{i}'
-            filepath = os.path.join(out_dir, f'{i}_{base}{ext}')
-            with open(filepath, 'wb') as f:
-                f.write(tex['data'])
+        key = tex['key']
+        image = _image_cache.get(key)
+        if image is not None:
+            images[i] = image
+            continue
+        if key in seen_keys:
+            seen_keys[key].append(i)
+            continue
+        ext = '.png' if tex['mime'] == 'image/png' else '.jpg'
+        digest = hashlib.sha1(str(key or tex.get('content_hash') or i).encode('utf-8')).hexdigest()[:16]
+        filepath = os.path.join(out_dir, f'{i}_{digest}{ext}')
+        seen_keys[key] = [i]
+        pending.append((key, filepath, tex['data']))
+
+    if pending:
+        pool = bnglink.get_worker_pool() if len(pending) > 1 else None
+        if pool is not None:
+            list(pool.map(_write_file, ((fp, data) for _, fp, data in pending)))
+        else:
+            for _, fp, data in pending:
+                _write_file((fp, data))
+        for key, filepath, _ in pending:
             image = bpy.data.images.load(filepath)
-            _image_cache[tex['key']] = image
-        images.append(image)
+            _image_cache[key] = image
+            for idx in seen_keys[key]:
+                images[idx] = image
     return images
 
 

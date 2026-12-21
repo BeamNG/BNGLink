@@ -50,10 +50,9 @@ public:
     UFUNCTION(BlueprintCallable, Category = "BngLink")
     bool BindSkin(int32 NodeCount, int64 SkinVerticesAddress, int32 VertexCount);
 
-    // Samples are packed as time float64, nodes float32 xyz, rotation float32 xyzw and translation float32 xyz.
+    // Samples are packed as time float64 and nodes float32 xyz.
     UFUNCTION(BlueprintCallable, Category = "BngLink")
-    bool SetTake(double Duration, int32 SampleCount, int32 NodeCount, int64 TimesAddress,
-        int64 NodesAddress, int64 RotationsAddress, int64 TranslationsAddress);
+    bool SetTake(double Duration, int32 SampleCount, int32 NodeCount, int64 TimesAddress, int64 NodesAddress);
 
     UFUNCTION(BlueprintCallable, Category = "BngLink")
     bool SetTakeIndices(int32 SampleCount, int32 IndexCount, int64 TimesAddress, int64 IndicesAddress);
@@ -64,9 +63,9 @@ public:
     UFUNCTION(BlueprintSetter, Category = "BngLink")
     void SetTime(double InTime);
 
-    // Sets the relative transform and uploads float32 node positions, unless NodesAddress is 0.
+    // Uploads float32 node positions and runs GPU skinning.
     UFUNCTION(BlueprintCallable, Category = "BngLink")
-    bool UpdateMesh(const FQuat& Rotation, const FVector& Translation, int64 NodesAddress, int32 NodeCount);
+    bool UpdateMesh(int64 NodesAddress, int32 NodeCount);
 
     FPrimitiveSceneProxy* CreateSceneProxy() override;
     FBoxSphereBounds CalcBounds(const FTransform& LocalToWorld) const override;
@@ -111,12 +110,6 @@ private:
 
     UPROPERTY()
     TArray<float> TakeNodes;
-
-    UPROPERTY()
-    TArray<float> TakeRotations;
-
-    UPROPERTY()
-    TArray<float> TakeTranslations;
 
     UPROPERTY()
     TArray<double> TakeIndexTimes;

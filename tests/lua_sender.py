@@ -2,19 +2,12 @@
 
 import hashlib
 import sys
-import types
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
 LUA_DIR = ROOT / 'beamng' / 'gelua'
 sys.path.insert(0, str(ROOT))
-
-if 'numba' not in sys.modules:
-    numba = types.ModuleType('numba')
-    numba.njit = lambda *args, **kwargs: lambda function: function
-    numba.prange = range
-    sys.modules['numba'] = numba
 
 import bnglink
 
@@ -44,6 +37,7 @@ class Receiver:
         self.comm.buffered_bytes = 0
         self.comm.last_completed_transfer_ids = {}
         self.comm.highest_transfer_ids = {}
+        self.comm.session_tokens = {}
         self.decoder = bnglink.BngDecoder()
         self.messages = []
         self.replies = []
@@ -51,7 +45,7 @@ class Receiver:
         self.dropped = False
 
     def handle(self, datagram):
-        _, kind, _, chunk, _ = bnglink.HEADER.unpack_from(datagram)
+        _, kind, _, _, chunk, _ = bnglink.HEADER.unpack_from(datagram)
         if kind == bnglink.KIND_BULK and chunk == 1 and not self.dropped:
             self.dropped = True
             return
@@ -60,10 +54,17 @@ class Receiver:
         self.comm.sock.sent.clear()
 
     def on_transfer(self, kind, payload):
+        if kind == bnglink.KIND_STREAM:
+            vehicles, camera = self.decoder.decode_stream(bytes(payload))
+            if vehicles:
+                self.messages.append(('sync', vehicles))
+            if camera is not None:
+                self.messages.append(('camera', camera))
+            return
         try:
             name, data = self.decoder.decode(kind, bytes(payload))
         except bnglink.MissingAsset as exc:
-            self.replies.append(f'init vehicle {exc.vehicle_id} missing'.encode())
+            self.replies.append(bnglink.init_reply(exc.vehicle_id, 'missing', exc.keys).encode())
             return
         self.messages.append((name, data))
         if name == 'control' and data == 'ping':
@@ -76,9 +77,9 @@ class Receiver:
             vehicle_id = data['vehicle_id']
             if vehicle_id in self.failed_inits:
                 self.failed_inits.remove(vehicle_id)
-                self.replies.append(f'init vehicle {vehicle_id} failed'.encode())
+                self.replies.append(bnglink.init_reply(vehicle_id, 'failed').encode())
             else:
-                self.replies.append(f'init vehicle {vehicle_id} ok'.encode())
+                self.replies.append(bnglink.init_reply(vehicle_id).encode())
 
 
 class LuaSender:
@@ -106,8 +107,13 @@ class LuaSender:
                 datagram = datagram.encode('latin-1')
                 self.datagrams.append((self.frame, datagram))
                 self.receiver.handle(datagram)
+            udp = self.ext('BNGLink_UDPComm')
+            reply_addr = None
+            if udp is not None:
+                cfg = udp.getSettings()
+                reply_addr = f"{cfg['receiverHost']}:{int(cfg['receiverPort'])}"
             for reply in self.receiver.replies:
-                self.harness.push(reply.decode('latin-1'))
+                self.harness.push(reply.decode('latin-1'), reply_addr)
             self.receiver.replies.clear()
 
     def messages(self, name):

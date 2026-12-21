@@ -6,11 +6,12 @@ local ffi = require('ffi')
 ffi.cdef('typedef struct { uint32_t startIndex; uint32_t indexCount; uint32_t materialId; } gpuPrimitive_t;')
 table.clear = require('table.clear')
 
-local H = {time = 0, sent = {}, incoming = {}, logs = {}, luaCommands = {}, loaded = {}, versions = {cef = 1, decal = 1}}
+local H = {time = 0, sent = {}, logs = {}, luaCommands = {}, loaded = {}, versions = {cef = 1, decal = 1}}
 harness = H
 
 local vfs = {}
 local function writeFile(path, data) vfs[path] = data end
+H.readFile = function(p) return vfs[p] end
 
 function log(level, tag, msg) H.logs[#H.logs + 1] = level .. ' ' .. tag .. ' ' .. tostring(msg) end
 function nop() end
@@ -22,7 +23,7 @@ function deepcopy(v)
   return r
 end
 function vec3(x, y, z) return {x = x, y = y, z = z} end
-os.clockhp = os.clock
+os.clockhp = function() return ffi.new('uint64_t', math.floor(os.clock() * 1000000)) end
 headless_mode = nil
 
 local STOCK_COLORS = {
@@ -73,6 +74,89 @@ function jsonEncode(v)
   return table.concat(out)
 end
 serialize = jsonEncode
+function jsonDecode(text)
+  local s = tostring(text)
+  local i, n = 1, #s
+  local function skipWs()
+    i = s:match('^%s*()', i)
+  end
+  local parseValue
+  local function parseString()
+    i = i + 1
+    local out = {}
+    while i <= n do
+      local c = s:sub(i, i)
+      if c == '"' then
+        i = i + 1
+        return table.concat(out)
+      elseif c == '\\' then
+        local esc = s:sub(i + 1, i + 1)
+        if esc == 'u' then
+          out[#out + 1] = string.char(tonumber(s:sub(i + 2, i + 5), 16) or 0)
+          i = i + 6
+        else
+          local map = {['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t'}
+          out[#out + 1] = map[esc] or esc
+          i = i + 2
+        end
+      else
+        local nextStop = s:find('["\\]', i) or (n + 1)
+        out[#out + 1] = s:sub(i, nextStop - 1)
+        i = nextStop
+      end
+    end
+    return table.concat(out)
+  end
+  parseValue = function()
+    skipWs()
+    local c = s:sub(i, i)
+    if c == '"' then return parseString() end
+    if c == '{' then
+      i = i + 1
+      local obj = {}
+      skipWs()
+      if s:sub(i, i) == '}' then i = i + 1; return obj end
+      while i <= n do
+        skipWs()
+        local k = parseString()
+        skipWs()
+        if s:sub(i, i) == ':' then i = i + 1 end
+        obj[k] = parseValue()
+        skipWs()
+        local sep = s:sub(i, i)
+        if sep == ',' then i = i + 1
+        elseif sep == '}' then i = i + 1; return obj
+        else return obj end
+      end
+      return obj
+    end
+    if c == '[' then
+      i = i + 1
+      local arr = {}
+      skipWs()
+      if s:sub(i, i) == ']' then i = i + 1; return arr end
+      while i <= n do
+        arr[#arr + 1] = parseValue()
+        skipWs()
+        local sep = s:sub(i, i)
+        if sep == ',' then i = i + 1
+        elseif sep == ']' then i = i + 1; return arr
+        else return arr end
+      end
+      return arr
+    end
+    if s:sub(i, i + 3) == 'true' then i = i + 4; return true end
+    if s:sub(i, i + 4) == 'false' then i = i + 5; return false end
+    if s:sub(i, i + 3) == 'null' then i = i + 4; return nil end
+    local numStr, nextIdx = s:match('^([%-]?%d+%.?%d*[eE]?[%+%-]?%d*)()', i)
+    if numStr and #numStr > 0 then
+      i = nextIdx
+      return tonumber(numStr)
+    end
+    return nil
+  end
+  return parseValue()
+end
 
 path = {split = function(p)
   local filename = p:match('[^/]*$')
@@ -84,13 +168,24 @@ FS = {
   directoryExists = function() return true end,
   directoryCreate = nop,
   findFiles = function() return {} end,
+  getUserPath = function() return '/user/' end,
 }
-io = {open = function(p)
+io = {open = function(p, mode)
+  if mode and mode:find('w') then
+    local buf = {}
+    return {
+      write = function(_, data) buf[#buf + 1] = tostring(data) end,
+      close = function() vfs[p] = table.concat(buf) end,
+    }
+  end
   local data = vfs[p]
   return data and {read = function() return data end, close = nop}
 end}
+function getMissionFilename() return H.missionName or 'mock_level' end
 function convertDDSToPNG(src, dst)
-  writeFile(dst, 'png:' .. vfs[src])
+  local body = vfs[src] or ''
+  if #body < 25 then body = body .. string.rep('0', 25 - #body) end
+  writeFile(dst, '\137PNG\r\n\26\n' .. body .. '\0\0\0\0IEND\174B`\130')
   return true
 end
 function templateRenderMapsPng(json, diffusePath)
@@ -115,18 +210,27 @@ package.preload['core/licensePlateDesign'] = function()
   return {loadDesign = function(p) return {format = {}, path = p} end}
 end
 
-local socket = {
-  send = function(_, data) H.sent[#H.sent + 1] = data end,
-  receive = function()
-    if #H.incoming == 0 then return nil end
-    local res = {}
-    for i, datagram in ipairs(H.incoming) do res[i] = {'127.0.0.1', datagram} end
-    H.incoming = {}
-    return res
-  end,
-}
-function createNetworkServer() return socket end
-destroyNetworkServer = nop
+H.sockets = {}
+local function makeSocket()
+  return {
+    incoming = {},
+    send = function(_, data) H.sent[#H.sent + 1] = data end,
+    receive = function(self)
+      if #self.incoming == 0 then return nil end
+      local res = {}
+      for i, packet in ipairs(self.incoming) do res[i] = {packet[1], packet[2]} end
+      self.incoming = {}
+      return res
+    end,
+  }
+end
+function createNetworkServer(_, port)
+  if not H.sockets[port] then
+    H.sockets[port] = makeSocket()
+  end
+  return H.sockets[port]
+end
+function destroyNetworkServer(_, port) H.sockets[port] = nil end
 
 local function matrix(c0, c1, c2, pos)
   return {
@@ -342,7 +446,17 @@ end
 H.vehicles = {[10] = makeVehicle(10), [11] = makeVehicle(11)}
 H.vehicleOrder = {10, 11}
 H.electrics = {lowbeam = 0, highbeam = 0, signal_l_filament = 0, signal_L = false}
-local registeredObjects = {}
+H.camera = {pos = {1.5, -4.0, 2.25}, quat = {0.0, 0.0, 0.38268343, 0.92387953}, fovDeg = 55.0}
+H.dof = {
+  enabled = false,
+  currentFocusDistance = '12.5',
+  maxRange = '20.0',
+  fStop = '2.8',
+  apertureBlades = '6',
+  anamorphic = '1.33',
+  isEnabled = function(self) return self.enabled end,
+}
+local registeredObjects = {DOFPostEffect = H.dof}
 
 be = {
   getObjectCount = function() return #H.vehicleOrder end,
@@ -378,6 +492,11 @@ local stubs = {
 core_vehicle_manager = stubs.core_vehicle_manager
 core_vehicles = {
   getModel = function() return {model = {Name = 'Mock Vehicle'}} end,
+}
+core_camera = {
+  getPositionXYZ = function() return H.camera.pos[1], H.camera.pos[2], H.camera.pos[3] end,
+  getQuatXYZW = function() return H.camera.quat[1], H.camera.quat[2], H.camera.quat[3], H.camera.quat[4] end,
+  getFovDeg = function() return H.camera.fovDeg end,
 }
 
 extensions = {}
@@ -416,13 +535,29 @@ function H.frame(dt)
   H.hook('onUpdate', dt, dt, dt)
   H.hook('onPreRender', dt)
   for _, entry in ipairs(H.luaCommands) do
+    if entry[2]:find('watchElectrics', 1, true) then
+      H.watchedElectrics = H.watchedElectrics or {}
+      H.watchedElectrics[entry[1]] = true
+    end
     extensions.BNGLink_BNGLink.materialValuesCallback(entry[1], {signal_L = H.electrics.signal_L})
   end
   H.luaCommands = {}
+  if H.watchedElectrics and H.lastSignalL ~= H.electrics.signal_L then
+    H.lastSignalL = H.electrics.signal_L
+    for vid in pairs(H.watchedElectrics) do
+      extensions.BNGLink_BNGLink.materialValuesCallback(vid, {signal_L = H.electrics.signal_L})
+    end
+  end
 end
 
-function H.push(datagram)
-  H.incoming[#H.incoming + 1] = datagram
+function H.push(datagram, addr, port)
+  port = port or 6000
+  if not H.sockets[port] then
+    H.sockets[port] = makeSocket()
+  end
+  local source = addr or '127.0.0.1:6001'
+  local socket = H.sockets[port]
+  socket.incoming[#socket.incoming + 1] = {source, datagram}
 end
 
 function H.takeSent()

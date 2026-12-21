@@ -4,6 +4,8 @@
 local M = {}
 
 local ffi = require('ffi')
+local buffer = require('string.buffer')
+local tonumber = tonumber
 local uintArray = ffi.typeof('uint32_t[?]')
 
 local logTag = 'BNGLink'
@@ -11,14 +13,39 @@ local logTag = 'BNGLink'
 local STATS_LOG_FRAMES = 240
 
 local FFIHelpers
+local UDPComm
 
 local syncSeq = 0
 local packetHeader = ffi.new('struct { uint32_t seq, vehicleCount; double simTime; }')
+local cameraBlock = ffi.new([[
+  struct {
+    char magic[4];
+    float pos[3];
+    float quat[4];
+    float fovDeg;
+    float focusDist;
+    float fStop;
+    float apertureBlades;
+    float anamorphic;
+    uint32_t flags;
+  }
+]])
+ffi.copy(cameraBlock.magic, 'CAM1', 4)
+cameraBlock.anamorphic = 1
+local CAMERA_BLOCK_BYTES = ffi.sizeof(cameraBlock)
+local CAMERA_FLAG_DOF = 1
+local dofEffect = nil
+local dofLookedUp = false
 local vehicleHeader = ffi.new('unsigned int[2]')
 local propHeader = ffi.new('unsigned int[1]')
 local origin = ffi.new('float[3]')
 local nodeBuf = {size = 0, data = ffi.new('float[?]', 0)}
 local propBuf = {size = 0, data = ffi.new('float[?]', 0)}
+local frameBuf = buffer.new(65536)
+local readyVehicles = {}
+local readyIds = {}
+local readyStates = {}
+local syncVehicleBytes = {}
 
 -- stats is logged every STATS_LOG_FRAMES (enableStats), bench accumulates until readBench (bench/run.lua)
 local stats = nil
@@ -52,7 +79,7 @@ local function addSend(counters, us, byteCount)
 end
 
 local function noteSend(elapsed, byteCount)
-  local us = elapsed * 1e6
+  local us = (tonumber(elapsed) or 0) * 1e6
   if bench then
     addSend(bench, us, byteCount)
   end
@@ -71,7 +98,7 @@ local function noteSend(elapsed, byteCount)
 end
 
 local function noteUpdate(elapsed)
-  local us = elapsed * 1e6
+  local us = (tonumber(elapsed) or 0) * 1e6
   if bench then
     bench.updateFrames = bench.updateFrames + 1
     bench.updateUs = bench.updateUs + us
@@ -106,6 +133,11 @@ local function prepareVehicle(vehicleId, state)
   state.syncPropHdr = ffi.string(propHeader, 4)
   state.damageRevision = 0
   state.syncDamage = ffi.string(uintArray(4), 16)
+  local nodeIndexById = {}
+  for index, nodeId in ipairs(state.cachedNodeIds) do
+    nodeIndexById[nodeId] = index - 1
+  end
+  state.nodeIndexById = nodeIndexById
 end
 
 local function updateDamage(state, brokenBeams, hiddenProps, switches)
@@ -142,7 +174,7 @@ local function growBuffer(buffer, count)
   return buffer.data
 end
 
-local function buildVehicleSyncBlock(veh, state)
+local function appendVehicleSyncBlock(veh, state)
   local nodeIds = state.cachedNodeIds
   local nodeFloats = #nodeIds * 3
   local nodes = growBuffer(nodeBuf, nodeFloats)
@@ -161,45 +193,108 @@ local function buildVehicleSyncBlock(veh, state)
     writeMatrix12(props, (i - 1) * 12, cachedProps[i].propObj:getLiveTransformWorld())
   end
 
-  return state.syncVehicleHdr
-      .. ffi.string(nodes, nodeFloats * 4)
-      .. ffi.string(origin, 12)
-      .. state.syncPropHdr
-      .. ffi.string(props, propFloats * 4)
-      .. state.syncDamage
+  local startLen = #frameBuf
+  frameBuf:put(state.syncVehicleHdr)
+  if nodeFloats > 0 then
+    frameBuf:putcdata(nodes, nodeFloats * 4)
+  end
+  frameBuf:putcdata(origin, 12)
+  frameBuf:put(state.syncPropHdr)
+  if propFloats > 0 then
+    frameBuf:putcdata(props, propFloats * 4)
+  end
+  frameBuf:put(state.syncDamage)
+  return #frameBuf - startLen
 end
 
-local function sendFrame(vehicleStates, simTime)
+local function appendCameraBlock()
+  cameraBlock.pos[0], cameraBlock.pos[1], cameraBlock.pos[2] = core_camera.getPositionXYZ()
+  local qx, qy, qz, qw = core_camera.getQuatXYZW()
+  -- BeamNG uses quaternions that rotate by q^-1 * v * q
+  -- We conjugate to convert to standard Hamilton form (q * v * q^-1)
+  cameraBlock.quat[0], cameraBlock.quat[1], cameraBlock.quat[2], cameraBlock.quat[3] = -qx, -qy, -qz, qw
+  cameraBlock.fovDeg = core_camera.getFovDeg()
+
+  if not dofLookedUp then
+    dofEffect = scenetree.findObject('DOFPostEffect')
+    dofLookedUp = true
+  end
+  if dofEffect and dofEffect:isEnabled() then
+    local focus = tonumber(dofEffect.currentFocusDistance) or 0
+    cameraBlock.focusDist = focus > 0 and focus or (tonumber(dofEffect.maxRange) or 10)
+    cameraBlock.fStop = tonumber(dofEffect.fStop) or 2.8
+    cameraBlock.apertureBlades = tonumber(dofEffect.apertureBlades) or 6
+    cameraBlock.anamorphic = tonumber(dofEffect.anamorphic) or 1
+    cameraBlock.flags = CAMERA_FLAG_DOF
+  elseif cameraBlock.flags ~= 0 then
+    cameraBlock.focusDist = 0
+    cameraBlock.fStop = 0
+    cameraBlock.apertureBlades = 0
+    cameraBlock.anamorphic = 1
+    cameraBlock.flags = 0
+  end
+
+  frameBuf:putcdata(cameraBlock, CAMERA_BLOCK_BYTES)
+end
+
+local function sendFrame(vehicleStates, simTime, syncCamera)
   local t0 = statsEnabled() and os.clockhp()
 
-  local blocks = {}
+  table.clear(readyVehicles)
+  table.clear(readyIds)
+  table.clear(readyStates)
+  table.clear(syncVehicleBytes)
+  local count = 0
   for i = 0, be:getObjectCount() - 1 do
     local veh = be:getObject(i)
-    local state = vehicleStates[veh:getId()]
+    local vehicleId = veh:getId()
+    local state = vehicleStates[vehicleId]
     if state and state.contentReady then
-      blocks[#blocks + 1] = buildVehicleSyncBlock(veh, state)
+      count = count + 1
+      readyVehicles[count] = veh
+      readyIds[count] = vehicleId
+      readyStates[count] = state
     end
   end
-  if #blocks == 0 then
+  local includeCamera = syncCamera and core_camera ~= nil
+  if count == 0 and not includeCamera then
     return
   end
 
   syncSeq = syncSeq + 1
   packetHeader.seq = syncSeq
-  packetHeader.vehicleCount = #blocks
+  packetHeader.vehicleCount = count
   packetHeader.simTime = simTime
-  local payload = ffi.string(packetHeader, 16) .. table.concat(blocks)
+
+  frameBuf:reset()
+  frameBuf:putcdata(packetHeader, 16)
+  local vehicleBytes = syncVehicleBytes
+  for i = 1, count do
+    vehicleBytes[readyIds[i]] = appendVehicleSyncBlock(readyVehicles[i], readyStates[i])
+  end
+  if includeCamera then
+    appendCameraBlock()
+  end
+  local payload = frameBuf:get()
   if t0 then
     noteSend(os.clockhp() - t0, #payload)
   end
-  extensions.BNGLink_UDPComm.sendStream(payload)
+  UDPComm.sendStream(payload, vehicleBytes)
 end
 
 local function onExtensionLoaded()
   FFIHelpers = extensions.BNGLink_FFIHelpers
+  UDPComm = extensions.BNGLink_UDPComm
+end
+
+local function onExtensionUnloaded()
+  dofEffect = nil
+  dofLookedUp = false
 end
 
 M.onExtensionLoaded = onExtensionLoaded
+M.onExtensionUnloaded = onExtensionUnloaded
+M.onClientEndMission = onExtensionUnloaded
 M.prepareVehicle = prepareVehicle
 M.updateDamage = updateDamage
 M.sendFrame = sendFrame

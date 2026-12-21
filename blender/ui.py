@@ -4,6 +4,7 @@ import os
 
 import bpy
 
+import bnglink
 from bnglink import settings
 import receiver
 
@@ -17,11 +18,20 @@ def set_live_preview(props, value):
     receiver.live_preview = value
 
 
+def get_advanced(props):
+    return bool(settings.get_pref('blender', 'advanced', False))
+
+
+def set_advanced(props, value):
+    settings.set_pref('blender', 'advanced', bool(value))
+
+
 class BNGLinkSettings(bpy.types.PropertyGroup):
     beamng_host: bpy.props.StringProperty(name='BeamNG IP', default=settings.HOST)
     beamng_port: bpy.props.IntProperty(name='Port', default=settings.BEAMNG_PORT, min=1, max=65535)
     receiver_host: bpy.props.StringProperty(name='Receiver IP', default=settings.HOST)
     receiver_port: bpy.props.IntProperty(name='Port', default=settings.RECEIVER_PORT, min=1, max=65535)
+    advanced: bpy.props.BoolProperty(name='Advanced', get=get_advanced, set=set_advanced)
     live_preview: bpy.props.BoolProperty(name='Live preview', get=lambda props: receiver.live_preview, set=set_live_preview)
     record_path: bpy.props.StringProperty(name='Record file', default=settings.default_takes_dir(), subtype='FILE_PATH')
     # Takes are recorded on their own time base, the playback framerate is chosen when loading
@@ -38,7 +48,10 @@ class BNGLINK_OT_toggle_receiver(bpy.types.Operator):
             receiver.stop()
         else:
             props = context.scene.bnglink
-            receiver.start(props.receiver_host, props.receiver_port, (props.beamng_host, props.beamng_port))
+            if props.advanced:
+                receiver.start(props.receiver_host, props.receiver_port, (props.beamng_host, props.beamng_port))
+            else:
+                receiver.start()
         return {'FINISHED'}
 
 
@@ -50,13 +63,19 @@ class BNGLINK_OT_toggle_recording(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         # Blender only shows the message when poll fails
-        cls.poll_message_set('Start the receiver first')
-        return receiver.link() is not None
+        link = receiver.link()
+        if link is None:
+            cls.poll_message_set('Start the receiver first')
+            return False
+        if link['usd'].saving:
+            cls.poll_message_set('Saving USD take...')
+            return False
+        return True
 
     def execute(self, context):
         usd = receiver.link()['usd']
         if usd.active:
-            usd.stop()
+            usd.stop(wait=False)
         else:
             usd.start(bpy.path.abspath(context.scene.bnglink.record_path))
         return {'FINISHED'}
@@ -128,25 +147,36 @@ class BNGLINK_PT_panel(bpy.types.Panel):
         props = context.scene.bnglink
         link = receiver.link()
 
-        if link and link['session'].connected:
-            host, port = link['session'].beamng_addr
-            layout.label(text=f'Connected to {host}:{port}', icon='LINKED')
-        else:
-            layout.label(text='Disconnected', icon='UNLINKED')
+        session = link['session'] if link else None
+        connected = bool(session and session.connected)
+        layout.label(
+            text=session.status_label() if connected else 'Disconnected',
+            icon='LINKED' if connected else 'UNLINKED',
+        )
 
         box = layout.box()
         box.label(text='Connection settings')
         # Read when the receiver starts
-        box.enabled = link is None
-        address_rows(box, 'BeamNG', props, 'beamng_host', 'beamng_port')
-        address_rows(box, 'Receiver', props, 'receiver_host', 'receiver_port')
+        row = box.row()
+        row.enabled = link is None
+        row.prop(props, 'advanced')
+        settings_box = box.column()
+        settings_box.enabled = link is None and props.advanced
+        address_rows(settings_box, 'BeamNG', props, 'beamng_host', 'beamng_port')
+        address_rows(settings_box, 'Receiver', props, 'receiver_host', 'receiver_port')
 
         big_button(layout, BNGLINK_OT_toggle_receiver, 'Stop receiver' if link else 'Start receiver')
 
         box = layout.box()
         box.label(text='Record and replay')
-        recording = link and link['usd'].active
-        big_button(box, BNGLINK_OT_toggle_recording, 'Stop recording to file' if recording else 'Start recording to file')
+        usd = link['usd'] if link else None
+        if usd and usd.saving:
+            record_label = 'Saving USD take...'
+        elif usd and usd.active:
+            record_label = 'Stop recording to file'
+        else:
+            record_label = 'Start recording to file'
+        big_button(box, BNGLINK_OT_toggle_recording, record_label)
         row = box.row()
         row.prop(props, 'live_preview')
         row.prop(props, 'record_path', text='')
@@ -172,5 +202,6 @@ def register():
 
 def unregister():
     receiver.stop()
+    bnglink.shutdown_workers()
     del bpy.types.Scene.bnglink
     unregister_classes()

@@ -2,7 +2,7 @@
 Run from Blender's Text Editor with this file open; results go to captures/blender_bench_split.csv.
 
 Frame split (ms per frame, frame = tick to tick):
-  apply      sync applied from Python: rigid + skin + mesh + body_xform + props_xform
+  apply      sync applied from Python: skin + mesh + props_xform
   eval       depsgraph evaluation, forced right after apply
   pre_draw   eval end -> first 3D view PRE_VIEW callback (draw cache rebuild, other regions)
   draw       PRE_VIEW -> last 3D view POST_PIXEL (engine draw submission)
@@ -15,7 +15,6 @@ import sys
 import time
 
 import bpy
-import numpy as np
 
 pkg_dir = os.path.dirname(bpy.context.space_data.text.filepath)
 root_dir = os.path.dirname(pkg_dir)
@@ -26,14 +25,15 @@ for path in (root_dir, pkg_dir, bench_dir):
 
 import capture
 import bnglink
+import mesh
 import vehicle
 from bnglink.transport import KIND_BULK, KIND_STREAM
 
 TEX_DIR = os.path.join(pkg_dir, 'bng_textures')
 SPLIT_CSV = capture.CAPTURE_DIR / 'blender_bench_split.csv'
-TIMER_KEYS = ('rigid', 'skin', 'mesh', 'body_xform', 'props_xform', 'apply',
+TIMER_KEYS = ('skin', 'mesh', 'props_xform', 'apply',
               'eval', 'pre_draw', 'draw', 'post_draw', 'frame')
-COUNT_KEYS = ('bodies', 'moved', 'reskinned', 'undrawn')
+COUNT_KEYS = ('bodies', 'undrawn')
 
 
 def log_event(message):
@@ -56,7 +56,7 @@ class BlenderReplayBench:
     def __init__(self):
         self.captures = capture.existing_captures()
         self.capture_index = 0
-        self.decoder = bnglink.BngDecoder()
+        self.decoder = bnglink.BngDecoder(hash_textures=False)
         self.vehicle_states = {}
         self.syncs = []
         self.frame_index = 0
@@ -126,15 +126,12 @@ class BlenderReplayBench:
             if name != 'init':
                 continue
             vehicle.build_meshes(data, self.vehicle_states, TEX_DIR)
-            state = self.vehicle_states[data['vehicle_id']]
-            zero_sync = {'node_raw': np.zeros((len(data['node_ids']), 3), np.float32)}
-            vehicle.apply_body(state, zero_sync, self.decoder)
 
         self.syncs = [self.decoder.decode(KIND_STREAM, payload)[1] for _, payload in capture.read_sync(path)]
         self.frame_index = 0
         self.samples = 0
         self.stats = dict.fromkeys(TIMER_KEYS + COUNT_KEYS, 0.0)
-        log_event(f'replaying {path.name} (rigid tolerance {vehicle.RIGID_TOLERANCE * 1000.0:g} mm)')
+        log_event(f'replaying {path.name}')
 
     def finish_capture(self, path):
         frames = self.samples
@@ -143,14 +140,12 @@ class BlenderReplayBench:
         row = {
             'vehicles': len(self.vehicle_states),
             'frames': frames,
-            'tolerance_mm': vehicle.RIGID_TOLERANCE * 1000.0,
             'view_fps': frames / stats['frame'] if stats['frame'] > 0 else 0.0,
         }
         for key in TIMER_KEYS:
             row[f'{key}_ms'] = stats[key] * per_frame * 1000.0
         for key in COUNT_KEYS:
             row[key] = stats[key] * per_frame
-        row['kept'] = row['bodies'] - row['moved'] - row['reskinned']
         self.rows.append(row)
         log_event(f'{path.name}: ' + ' '.join(f'{key}={value}' for key, value in capture.format_row(row).items()))
 
@@ -189,13 +184,31 @@ class BlenderReplayBench:
 
         stats = self.stats
         self.frame_start = now
-        for sync in self.syncs[self.frame_index]:
+        frame_syncs = self.syncs[self.frame_index]
+        skin_jobs = []
+        skinned_bodies = []
+        for sync in frame_syncs:
             state = self.vehicle_states[sync['vehicle_id']]
             vehicle.apply_damage(state, sync)
-            vehicle.apply_body(state, sync, self.decoder, stats)
-            t0 = time.perf_counter()
-            vehicle.apply_transforms(state, sync)
-            stats['props_xform'] += time.perf_counter() - t0
+            job = vehicle.prepare_body_skin(state, sync)
+            if job is not None:
+                skin_jobs.append(job)
+                skinned_bodies.append(state['body'])
+        t_skin = time.perf_counter()
+        futures = bnglink.submit_skins(skin_jobs)
+        t_xform = time.perf_counter()
+        for sync in frame_syncs:
+            vehicle.apply_transforms(self.vehicle_states[sync['vehicle_id']], sync)
+        t_xform_end = time.perf_counter()
+        stats['props_xform'] += t_xform_end - t_xform
+        for future in futures:
+            future.result()
+        t_mesh = time.perf_counter()
+        stats['skin'] += (t_xform - t_skin) + (t_mesh - t_xform_end)
+        for body in skinned_bodies:
+            mesh.refresh_mesh(body['mesh'], body['obj'])
+        stats['mesh'] += time.perf_counter() - t_mesh
+        stats['bodies'] += len(skinned_bodies)
         t0 = time.perf_counter()
         stats['apply'] += t0 - now
         bpy.context.evaluated_depsgraph_get()

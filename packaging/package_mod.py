@@ -1,9 +1,12 @@
-import argparse
 import io
 import json
+import sys
 import time
 import zipfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build import run_packager_cli, stamp_text
 
 MOD_NAME = 'bnglink_beamng'
 ICON_SIZE = (96, 96)
@@ -15,7 +18,7 @@ root_dir = Path(__file__).resolve().parent.parent
 packaging_dir = root_dir / 'packaging'
 gelua_source_dir = root_dir / 'beamng' / 'gelua'
 vlua_source_dir = root_dir / 'beamng' / 'vlua'
-ui_source_dir = root_dir / 'ui'
+ui_source_dir = root_dir / 'UI'
 meta_path = packaging_dir / 'modinfo.json'
 thumbnail_path = packaging_dir / 'thumbnail.png'
 icon_override_path = packaging_dir / 'icon.jpg'
@@ -30,7 +33,6 @@ def open_image(path):
             f'Pillow is needed to derive mod manager art from {path} '
             '(pip install pillow) - or provide packaging/icon.jpg and empty packaging/screenshots/'
         )
-    from PIL import Image
     return Image.open(path)
 
 
@@ -123,18 +125,17 @@ def build(version=None, out_dir=None):
         pack_manager_art(archive, info_dir, attachments)
         archive.writestr((info_dir / 'info.json').as_posix(), json.dumps(build_info_json(meta, version, attachments), indent=2))
         for relative_path, path in sorted(content_files.items()):
-            archive.write(path, relative_path.as_posix())
+            if path.name == 'Discovery.lua':
+                archive.writestr(relative_path.as_posix(), stamp_text(path, r"local version = '[^']*'", f"local version = '{version}'"))
+            else:
+                archive.write(path, relative_path.as_posix())
     print(f'Wrote {out} (v{version})')
     return out
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Package the BNGLink BeamNG mod zip (mod repo format).')
-    parser.add_argument('--version', help='Version written to info.json version_string (default: value in the VERSION file)')
-    parser.add_argument('--out', help='Output directory (default: current folder)')
-    args = parser.parse_args()
-    build(version=args.version, out_dir=args.out)
-
-
 if __name__ == '__main__':
-    main()
+    run_packager_cli(
+        'Package the BNGLink BeamNG mod zip (mod repo format).',
+        'Version written to info.json version_string (default: value in the VERSION file)',
+        build,
+    )

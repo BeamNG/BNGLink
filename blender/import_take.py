@@ -37,13 +37,15 @@ class VehicleBake:
         self.playhead = usd_reader.Playhead(segment)
         self.state = state
         self.body = state['body']
-        self.objects = [state['root']] + ([self.body['obj']] if self.body else []) + [prop['obj'] for prop in state['props']]
+        self.objects = [state['root']] + [prop['obj'] for prop in state['props']]
         for obj in self.objects:
             obj.rotation_mode = 'QUATERNION'
         # The root empty survives rebuilds and would keep the keys of a previous import
         state['root'].animation_data_clear()
         self.quats = {}
+        self.prop_hidden = {}
         self.snapshots = []
+        self.prev_positions = None
         self.slot_keys = True
         # Material swaps can only be keyed on object-linked slots
         self.slots = [(obj, index) for targets in state['switch_targets'].values()
@@ -53,7 +55,7 @@ class VehicleBake:
             obj.material_slots[index].material = obj.data.materials[index]
         self.sequences = self._texture_sequences()
 
-    def key(self, frame, sample, decoder):
+    def key(self, frame, sample):
         state = self.state
         step = self.playhead.step(sample)
         # Before the switch updates: switch materials are copies and must inherit the image keys
@@ -69,16 +71,24 @@ class VehicleBake:
             self._key_switches(step.switches, frame)
 
         vehicle.apply_damage(state, step.sync)
-        vehicle.apply_body(state, step.sync, decoder)
+        vehicle.apply_body(state, step.sync, refresh=False)
         vehicle.apply_transforms(state, step.sync)
         for obj in self.objects:
             self._key_transform(obj, frame)
         for prop in state['props']:
-            prop['obj'].keyframe_insert('hide_viewport', frame=frame)
-            prop['obj'].keyframe_insert('hide_render', frame=frame)
-        if self.body is not None and state['rigid']['mode'][0] == bnglink.RIGID_RESKIN:
-            # The deformed vertices were just written into the mesh
-            self.snapshots.append((frame, np.array(self.body['positions'])))
+            obj = prop['obj']
+            hidden = obj.hide_viewport
+            if self.prop_hidden.get(obj) != hidden:
+                self.prop_hidden[obj] = hidden
+                obj.keyframe_insert('hide_viewport', frame=frame)
+                obj.keyframe_insert('hide_render', frame=frame)
+        if self.body is not None:
+            positions = self.body['positions']
+            if self.prev_positions is None:
+                self.prev_positions = np.array(positions)
+                self.snapshots.append((frame, self.prev_positions.copy()))
+            elif bnglink.positions_changed(positions, self.prev_positions, 1e-4):
+                self.snapshots.append((frame, self.prev_positions.copy()))
 
     def build_shape_keys(self, end_frame):
         # One key per reskinned frame, at weight 1 until the next reskin.
@@ -152,7 +162,7 @@ class VehicleBake:
 
 
 def import_take(path, fps=None):
-    take = usd_reader.Take(path, fps)
+    take = usd_reader.Take(path, fps, hash_textures=False)
     scene = bpy.context.scene
     # Blender plays fps / fps_base, which also covers 29.97-style rates
     scene.render.fps = round(take.fps)
@@ -165,14 +175,13 @@ def import_take(path, fps=None):
     for segment in take.segments:
         vehicle.build_meshes(segment.init, states, TEX_DIR)
     bakes = [VehicleBake(segment, states[segment.vehicle_id]) for segment in take.segments]
-    decoder = bnglink.BngDecoder()
     existing_actions = set(bpy.data.actions)
     for frame in range(first, last + 1):
         # Evaluates the keys so far, so the new state is applied on top of the take, not overwritten
         scene.frame_set(frame)
         sample = take.to_capture_frame(frame)
         for bake in bakes:
-            bake.key(frame, sample, decoder)
+            bake.key(frame, sample)
     for bake in bakes:
         bake.build_shape_keys(last)
     # Constant keys reproduce the sampled frames exactly

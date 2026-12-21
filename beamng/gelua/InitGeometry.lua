@@ -88,34 +88,14 @@ end
 
 -- GPUMesh indices are global while flexmesh locators are local, find the offset that maps every corner in range
 local function inferVertexOffset(part, flexVertCount)
-  local indices = part.sourceIndices
-  local primitives = part.primitives
-
-  for offset = part.globalMaxIdx - flexVertCount + 1, part.globalMinIdx, -1 do
-    local ok = true
-    for primitiveIdx = 0, part.primitiveCount - 1 do
-      local primitive = primitives[primitiveIdx]
-      local indexEnd = min(primitive.startIndex + primitive.indexCount, part.sourceIndexCount)
-      for idx = primitive.startIndex, indexEnd - 1 do
-        local flexIdx = indices[idx] - offset
-        if flexIdx < 0 or flexIdx >= flexVertCount then
-          ok = false
-          break
-        end
-      end
-      if not ok then
-        break
-      end
-    end
-    if ok then
-      return offset
-    end
+  if part.globalMaxIdx - part.globalMinIdx < flexVertCount then
+    return part.globalMinIdx
   end
   return nil
 end
 
 -- Primitive ranges of the flexmesh plus the switch id of every primitive
-local function collectFlexIndices(indices, indicesCount, flexmesh, switchIdsByPrimitive)
+local function collectFlexIndices(indicesCount, flexmesh, switchIdsByPrimitive)
   local primitives = FFIHelpers.getPrimitives(flexmesh)
   local cornerIndexCount = 0
   local triangleCount = 0
@@ -175,7 +155,7 @@ local function buildParts(meshInfo, flexSwitchTargets, hiddenOccupantMeshes)
     if not hiddenOccupantMeshes[FFIHelpers.normalizeMeshName(flex.meshName)] then
       local switchIdsByPrimitive = FFIHelpers.findByMeshName(flexSwitchTargets, flex.meshName) or {}
       local primitives, primitiveCount, switchIds, cornerIndexCount, triangleCount = collectFlexIndices(
-        indices, meshInfo.indicesCount, flex, switchIdsByPrimitive)
+        meshInfo.indicesCount, flex, switchIdsByPrimitive)
 
       if cornerIndexCount > 0 then
         local uniqueCount = 0
@@ -227,24 +207,27 @@ local function buildParts(meshInfo, flexSwitchTargets, hiddenOccupantMeshes)
   return parts
 end
 
-local function findPropPidByMesh(veh, meshName)
-  local norm = FFIHelpers.normalizeMeshName(meshName)
+local function buildPropPidCache(veh)
+  local cache = {}
   for propIdx = 0, veh:getPropCount() - 1 do
     local name = veh:getProp(propIdx):getMeshName()
-    if name == meshName or FFIHelpers.normalizeMeshName(name) == norm then
-      return propIdx
+    if name ~= '' then
+      if cache[name] == nil then cache[name] = propIdx end
+      local norm = FFIHelpers.normalizeMeshName(name)
+      if cache[norm] == nil then cache[norm] = propIdx end
     end
   end
-  return nil
+  return cache
 end
 
 -- GPUMesh props matched to a vehicle prop, sorted by name
 local function buildPropsCache(veh, meshInfo, propSwitchTargets, hiddenOccupantMeshes)
+  local propPidCache = buildPropPidCache(veh)
   local cachedProps = {}
   for propIdx = 0, meshInfo.propmeshesCount - 1 do
     local gpuProp = meshInfo:propmeshes(propIdx)
     if not hiddenOccupantMeshes[FFIHelpers.normalizeMeshName(gpuProp.meshName)] then
-      local pid = findPropPidByMesh(veh, gpuProp.meshName)
+      local pid = FFIHelpers.findByMeshName(propPidCache, gpuProp.meshName)
       if pid then
         local propObj = veh:getProp(pid)
         local bindMat = gpuProp.rotation:getMatrix()
@@ -436,70 +419,36 @@ local function gatherPartCornerFloats(src, part, width)
   return ffi.string(buf, part.cornerIndexCount * width * 4)
 end
 
-local function uint32sPartMaterialIds(part, remap)
+local function uint32sPartTriField(part, remap)
   local buf = uintArray(part.triangleCount)
   local outIdx = 0
   local primitives = part.primitives
   for primitiveIdx = 0, part.primitiveCount - 1 do
     local primitive = primitives[primitiveIdx]
     local indexEnd = min(primitive.startIndex + primitive.indexCount, part.sourceIndexCount)
-    local matId = primitive.materialId
+    local value = remap and (remap[primitive.materialId] or 0) or (part.switchIds[primitiveIdx] + 1)
     for _ = 1, math.floor((indexEnd - primitive.startIndex) / 3) do
-      buf[outIdx] = remap[matId]
+      buf[outIdx] = value
       outIdx = outIdx + 1
     end
   end
   return ffi.string(buf, part.triangleCount * 4)
 end
 
-local function uint32sPartSwitchIds(part)
-  local buf = uintArray(part.triangleCount)
-  local outIdx = 0
-  local primitives = part.primitives
-  for primitiveIdx = 0, part.primitiveCount - 1 do
-    local primitive = primitives[primitiveIdx]
-    local indexEnd = min(primitive.startIndex + primitive.indexCount, part.sourceIndexCount)
-    local switchId = part.switchIds[primitiveIdx] + 1
-    for _ = 1, math.floor((indexEnd - primitive.startIndex) / 3) do
-      buf[outIdx] = switchId
-      outIdx = outIdx + 1
-    end
-  end
-  return ffi.string(buf, part.triangleCount * 4)
-end
-
-local function uint32sPropMaterialIds(prop, remap)
+local function uint32sPropTriField(prop, remap)
   local buf = uintArray(prop.triangleCount)
-  local defaultMat = remap[0] or 0
+  local defaultValue = remap and (remap[0] or 0) or 0
   for i = 0, prop.triangleCount - 1 do
-    buf[i] = defaultMat
+    buf[i] = defaultValue
   end
   local primitives = prop.primitives
   for primitiveIdx = 0, prop.primitiveCount - 1 do
     local primitive = primitives[primitiveIdx]
     local firstTriangle = math.floor(primitive.startIndex / 3)
     local primitiveTriangleCount = math.floor(primitive.indexCount / 3)
-    local matId = remap[primitive.materialId]
+    local value = remap and (remap[primitive.materialId] or 0) or (prop.switchIds[primitiveIdx] + 1)
     for i = 0, primitiveTriangleCount - 1 do
-      buf[firstTriangle + i] = matId
-    end
-  end
-  return ffi.string(buf, prop.triangleCount * 4)
-end
-
-local function uint32sPropSwitchIds(prop)
-  local buf = uintArray(prop.triangleCount)
-  for i = 0, prop.triangleCount - 1 do
-    buf[i] = 0
-  end
-  local primitives = prop.primitives
-  for primitiveIdx = 0, prop.primitiveCount - 1 do
-    local primitive = primitives[primitiveIdx]
-    local firstTriangle = math.floor(primitive.startIndex / 3)
-    local primitiveTriangleCount = math.floor(primitive.indexCount / 3)
-    local switchId = prop.switchIds[primitiveIdx] + 1
-    for i = 0, primitiveTriangleCount - 1 do
-      buf[firstTriangle + i] = switchId
+      buf[firstTriangle + i] = value
     end
   end
   return ffi.string(buf, prop.triangleCount * 4)
@@ -523,6 +472,13 @@ local function build(veh, vehicleId, meshInfo, switchTargets)
   -- Flex vertex data follows the deformation, so the geometry key leaves it out
   local payload, keyParts = {}, {}
 
+  local initNodes = floatArray(#nodeIds * 3)
+  for i = 1, #nodeIds do
+    local base = (i - 1) * 3
+    initNodes[base], initNodes[base + 1], initNodes[base + 2] = veh:getNodePositionXYZ(nodeIds[i])
+  end
+  payload[#payload + 1] = ffi.string(initNodes, #nodeIds * 12)
+
   local vertices = readArray(meshInfo, 'verticesGet', 'float[?]', meshInfo.verticesCount * 3)
   local normals = readArray(meshInfo, 'normalsGet', 'float[?]', meshInfo.normalsCount * 3)
   local tangents = readArray(meshInfo, 'tangentsGet', 'float[?]', meshInfo.tangentsCount * 4)
@@ -542,8 +498,8 @@ local function build(veh, vehicleId, meshInfo, switchTargets)
       addStaticBytes(payload, keyParts, part.skinning)
       addStaticBytes(payload, keyParts, gatherPartCornerFloats(uvs, part, 2))
       addStaticBytes(payload, keyParts, gatherPartCornerFloats(uvs2, part, 2))
-      addStaticBytes(payload, keyParts, uint32sPartMaterialIds(part, materialIndexById))
-      addStaticBytes(payload, keyParts, uint32sPartSwitchIds(part))
+      addStaticBytes(payload, keyParts, uint32sPartTriField(part, materialIndexById))
+      addStaticBytes(payload, keyParts, uint32sPartTriField(part))
     end
   end
 
@@ -562,8 +518,8 @@ local function build(veh, vehicleId, meshInfo, switchTargets)
     addStaticBytes(payload, keyParts, ffi.string(indices, indexCount * 4))
     addStaticBytes(payload, keyParts, gatherFloatsByCount(readArray(gpuProp, 'uv1Get', 'float[?]', gpuProp.uv1Count * 2), indices, indexCount, 2))
     addStaticBytes(payload, keyParts, gatherFloatsByCount(readArray(gpuProp, 'uv2Get', 'float[?]', gpuProp.uv2Count * 2), indices, indexCount, 2))
-    addStaticBytes(payload, keyParts, uint32sPropMaterialIds(prop, materialIndexById))
-    addStaticBytes(payload, keyParts, uint32sPropSwitchIds(prop))
+    addStaticBytes(payload, keyParts, uint32sPropTriField(prop, materialIndexById))
+    addStaticBytes(payload, keyParts, uint32sPropTriField(prop))
   end
 
   return {

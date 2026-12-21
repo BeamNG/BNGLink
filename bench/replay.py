@@ -24,9 +24,10 @@ def build_states(decoder, path):
         if name != 'init':
             continue
         merged, _, total = bnglink.merge_part_skins(data['parts'])
+        plan = None if merged is None else bnglink.prepare_skin(merged, len(data['node_ids']))
         states[vehicle_id] = {
-            'skin': merged,
-            'out': None if merged is None else np.empty((total, 3), dtype=np.float32),
+            'plan': plan,
+            'out': None if plan is None else np.empty((total, 3), dtype=np.float32),
             'verts': total,
         }
     return states
@@ -38,8 +39,8 @@ def warmup(decoder, states, payloads):
     _, syncs = decoder.decode(KIND_STREAM, payloads[0])
     for sync in syncs:
         state = states.get(sync['vehicle_id'])
-        if state and state['skin'] is not None:
-            decoder.deform_body(sync['node_raw'], state['skin'], state['out'])
+        if state and state['plan'] is not None:
+            bnglink.deform_skin(state['plan'], sync['node_raw'], state['out'])
 
 
 def bench_capture(decoder, path):
@@ -58,8 +59,8 @@ def bench_capture(decoder, path):
         t0 = time.perf_counter()
         for sync in syncs:
             state = states.get(sync['vehicle_id'])
-            if state and state['skin'] is not None:
-                decoder.deform_body(sync['node_raw'], state['skin'], state['out'])
+            if state and state['plan'] is not None:
+                bnglink.deform_skin(state['plan'], sync['node_raw'], state['out'])
         skin_s += time.perf_counter() - t0
         frames += 1
 

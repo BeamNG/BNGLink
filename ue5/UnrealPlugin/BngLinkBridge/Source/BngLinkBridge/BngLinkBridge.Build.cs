@@ -14,7 +14,7 @@ public class BngLinkBridge : ModuleRules
             "Core",
             "CoreUObject",
             "Engine",
-            "ImageWrapper",
+            "ImageCore",
             "Projects",
             "RenderCore",
             "RHI"
